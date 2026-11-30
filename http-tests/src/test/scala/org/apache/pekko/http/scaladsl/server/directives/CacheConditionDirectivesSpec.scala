@@ -71,6 +71,20 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "return PreconditionFailed without invoking the inner route for PUT with If-None-Match wildcard" in {
+      val handlerInvoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val write: Route = context => {
+        handlerInvoked.set(true)
+        completeOk(context)
+      }
+      val route = conditional(tag) { write }
+
+      Put("/report", HttpEntity("updated report")) ~> `If-None-Match`.`*` ~> route ~> check {
+        status shouldEqual PreconditionFailed
+        handlerInvoked.get() shouldBe false
+      }
+    }
+
     "return NotModified for matching resources" in {
       Get() ~> `If-None-Match`.`*` ~> ifModifiedSince ~> taggedAndTimestamped ~> check {
         status shouldEqual NotModified
@@ -119,6 +133,37 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       Get() ~> `If-None-Match`(weakTag) ~> weak ~> check {
         status shouldEqual NotModified
         headers should contain theSameElementsAs (List(ETag(weakTag), `Last-Modified`(timestamp)))
+      }
+    }
+
+    "compare weak and strong validators differently in lists over HTTP/1.1" in {
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val current = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        current(context)
+      }
+      val route = conditional(tag) { inner }
+      val weakList = "\"old\", W/\"fresh\""
+
+      Get("/revision").addHeader(RawHeader("If-None-Match", weakList)) ~!> route ~> check {
+        status shouldBe NotModified
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        header[ETag] shouldBe Some(ETag("fresh"))
+        responseEntity.isKnownEmpty shouldBe true
+        invoked.get() shouldBe false
+      }
+
+      Get("/revision").addHeader(RawHeader("If-Match", weakList)) ~!> route ~> check {
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "\"old\", \"fresh\"")) ~!> route ~> check {
+        status shouldBe OK
+        responseAs[String] shouldBe "current revision"
+        invoked.get() shouldBe true
       }
     }
 
@@ -175,6 +220,30 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "serve a partial GET response only for an exactly matching If-Range date" in {
+      val lastModified = DateTime(2024, 1, 2, 3, 4, 5)
+      val route = conditional(lastModified) {
+        withRangeSupport {
+          complete("ABCDEFGHIJ")
+        }
+      }
+      val range = Range(ByteRange(2, 4))
+
+      Get().withHeaders(range, `If-Range`(lastModified)) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PartialContent
+        header[`Content-Range`].map(_.value) shouldBe Some("bytes 2-4/10")
+        responseAs[String] shouldBe "CDE"
+      }
+
+      Get().withHeaders(range, `If-Range`(lastModified + 1000)) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        header[`Content-Range`] shouldBe None
+        responseAs[String] shouldBe "ABCDEFGHIJ"
+      }
+    }
+
     "not filter out a `Range` header if `If-Range` does match the ETag" in {
       Get() ~> `If-Range`(tag) ~> Range(ByteRange(0, 10)) ~> {
         (conditional(tag, timestamp) & optionalHeaderValueByType(Range)) { echoComplete }
@@ -204,6 +273,46 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       Get() ~> `If-None-Match`(EntityTag("old")) ~> timestampedOnly ~> check {
         status shouldEqual OK
         headers should contain theSameElementsAs (List(`Last-Modified`(timestamp)))
+      }
+    }
+
+    for (method <- List(HttpMethods.GET, HttpMethods.HEAD)) {
+      s"ignore If-Modified-Since for ${method.value} with a concrete If-None-Match but no ETag" in {
+        val request = HttpRequest(method = method, headers = List(`If-None-Match`(EntityTag("old")), ifModifiedSince))
+        request ~> timestampedOnly ~> check {
+          status shouldEqual OK
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+
+      s"honor If-Modified-Since for ${method.value} without an If-None-Match or ETag" in {
+        HttpRequest(method = method, headers = List(ifModifiedSince)) ~> timestampedOnly ~> check {
+          status shouldEqual NotModified
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+
+      s"return NotModified for ${method.value} with a wildcard If-None-Match but no ETag, ignoring If-Modified-Since" in {
+        // The date alone would select the representation, as it was modified after the given time.
+        val request = HttpRequest(method = method,
+          headers = List(`If-None-Match`.`*`, `If-Modified-Since`(timestamp - 1000)))
+        request ~> timestampedOnly ~> check {
+          status shouldEqual NotModified
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+    }
+
+    "return PreconditionFailed for PUT with a wildcard If-None-Match but no ETag" in {
+      Put() ~> `If-None-Match`.`*` ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+        headers shouldEqual Nil
+      }
+    }
+
+    "ignore a wildcard If-None-Match when neither an ETag nor a modification date is known" in {
+      Put() ~> `If-None-Match`.`*` ~> conditional(None, None) { completeOk } ~> check {
+        status shouldEqual OK
       }
     }
   }

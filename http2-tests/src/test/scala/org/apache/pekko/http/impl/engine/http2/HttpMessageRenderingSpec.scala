@@ -88,6 +88,23 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       result shouldEqual Some("default server")
     }
 
+    "render an explicit typed Accept in a response" in {
+      val builder = new VectorBuilder[(String, String)]
+      renderServerHeaders(Seq(Accept(MediaRange(MediaTypes.`application/json`))), builder)
+      builder.result().collect { case ("accept", value) => value } shouldBe Seq("application/json")
+    }
+
+    "keep a modeled Accept out of response trailer fields" in {
+      val preferred = Accept(MediaRange(MediaTypes.`application/json`))
+      HttpMessageRendering.renderHeaders(
+        Seq(preferred),
+        NoLogging,
+        isServer = true,
+        shouldRenderAutoHeaders = false,
+        isTrailer = true,
+        dateHeaderRendering = DateHeaderRendering.Unavailable) shouldBe empty
+    }
+
     "keep server header if explicitly provided (in server mode)" in {
       val builder = new VectorBuilder[(String, String)]
       renderServerHeaders(Seq(Server("explicit server")), builder, Some(("server", "default server")))
@@ -150,6 +167,27 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       value1.exists(_._1 == "date") shouldBe false
     }
 
+    "render only the host and port of a modeled HTTP/2 request authority" in {
+      val host = Uri.Host("example.test")
+      val ipv6 = Uri.Host("[2001:db8::7]")
+      val syntheticUserInfo = "synthetic-component"
+      val cases = Seq(
+        Uri.Authority(host) -> "example.test",
+        Uri.Authority(host, userinfo = syntheticUserInfo) -> "example.test",
+        Uri.Authority(host, 8443, syntheticUserInfo) -> "example.test:8443",
+        Uri.Authority(ipv6, 8443, syntheticUserInfo) -> "[2001:db8::7]:8443")
+      for ((authority, expected) <- cases)
+        HttpMessageRendering.renderRequestAuthority(authority) shouldBe expected
+    }
+
+    "render the rewritten target of an OPTIONS request retaining its original target attribute" in {
+      // The renderer reads the rewritten URI, not the server-side marker; keep that separation explicit.
+      val request = HttpRequest(HttpMethods.OPTIONS, uri = "https://example.com")
+        .addAttribute(AttributeKeys.asteriskRequestTarget, "*")
+        .withUri("https://example.com/internal")
+      pseudoHeaders(request, "https", Uri.Authority.Empty) should contain(":path" -> "/internal")
+    }
+
     "take ':scheme' and ':authority' of a relative URI from the connection" in {
       // RFC 9113 8.3.1: ':scheme' is mandatory and ':authority' must not be empty
       pseudoHeaders(HttpRequest(uri = "/foo"), "https", Uri.Authority(Uri.Host("example.com"))) shouldEqual
@@ -202,6 +240,48 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    "render server-wide OPTIONS for absolute HTTP and HTTPS URIs with no path or query" in {
+      val methods = Seq(HttpMethods.OPTIONS, HttpMethod.custom("OPTIONS"))
+      val authority = "example.test:8443"
+
+      for (scheme <- Seq("http", "https"); method <- methods) {
+        val request = HttpRequest(method = method, uri = s"$scheme://$authority")
+        withClue(s"$scheme $method: ") {
+          pseudoHeaders(request, "https", Uri.Authority(Uri.Host("fallback.test")),
+            sendAsteriskOptions = true) shouldEqual
+          Map(":method" -> "OPTIONS", ":scheme" -> scheme, ":authority" -> authority, ":path" -> "*")
+        }
+      }
+    }
+
+    "preserve resource paths and query presence for OPTIONS" in {
+      val cases = Seq(
+        "/" -> "/",
+        "/?" -> "/?",
+        "/?mode=full" -> "/?mode=full",
+        "https://example.test/" -> "/",
+        "https://example.test?" -> "/?",
+        "https://example.test?mode=full" -> "/?mode=full")
+
+      for ((target, expectedPath) <- cases) {
+        val request = HttpRequest(method = HttpMethods.OPTIONS, uri = target)
+        withClue(s"$target: ") {
+          pseudoHeaders(request, "https", Uri.Authority(Uri.Host("example.test")),
+            sendAsteriskOptions = true) shouldEqual
+          Map(":method" -> "OPTIONS", ":scheme" -> "https", ":authority" -> "example.test", ":path" -> expectedPath)
+        }
+      }
+    }
+
+    "honor an explicit raw request target before deriving the server-wide OPTIONS target" in {
+      val request = HttpRequest(
+        method = HttpMethods.OPTIONS,
+        uri = "https://example.test",
+        headers = List(`Raw-Request-URI`("/health")))
+      pseudoHeaders(request, "https", Uri.Authority(Uri.Host("fallback.test")), sendAsteriskOptions = true) should
+      contain(":path" -> "/health")
+    }
+
     "handle empty trailer" in {
       val config = ConfigFactory.load("reference.conf")
       Try {
@@ -220,7 +300,7 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
 
   }
 
-  "Outgoing HTTP/2 modeled fields" should {
+  "Outgoing HTTP/2 fields" should {
     def requestPairs(headers: HttpHeader*): Seq[(String, AnyRef)] = {
       val rendering = new RequestRendering(ClientConnectionSettings(ConfigFactory.load("reference.conf")), NoLogging,
         "https", Uri.Authority(Uri.Host("example.com")))
@@ -236,6 +316,41 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
 
     val marker = RawHeader("x-end-to-end", "kept")
     val upgrade = Upgrade(immutable.Seq(UpgradeProtocol("websocket")))
+
+    "render a typed Accept-Encoding header in a response" in {
+      val encodings = `Accept-Encoding`(HttpEncodingRange(HttpEncodings.gzip), HttpEncodingRange(HttpEncodings.deflate))
+      val pairs = responsePairs(encodings)
+      pairs should contain(":status" -> "200")
+      pairs.collect { case ("accept-encoding", value) => value } shouldBe Seq("gzip, deflate")
+    }
+
+    "preserve Content-Location metadata in requests and responses" in {
+      val header = `Content-Location`(Uri("previous"))
+      val request = HttpRequest(HttpMethods.PUT, "/draft", headers = List(header), entity = HttpEntity("draft"))
+      val rendering = new RequestRendering(ClientConnectionSettings(ConfigFactory.load("reference.conf")), NoLogging,
+        "https", Uri.Authority(Uri.Host("example.com")))
+      val requestFields = rendering(request).initialHeaders.keyValuePairs
+
+      requestFields should contain(":method" -> "PUT")
+      requestFields should contain(":path" -> "/draft")
+      requestFields should contain("content-location" -> "previous")
+      responsePairs(header) should contain("content-location" -> "previous")
+      HttpMessageRendering.renderHeaders(
+        Seq(header),
+        NoLogging,
+        isServer = false,
+        shouldRenderAutoHeaders = false,
+        isTrailer = true,
+        dateHeaderRendering = DateHeaderRendering.Unavailable) shouldBe empty
+    }
+
+    "lowercase a raw application initial field name without changing its value" in {
+      val header = RawHeader("X-Report-Label", "Spring Menu 2026")
+      val expected = Seq("x-report-label" -> "Spring Menu 2026")
+
+      requestPairs(header).filter(_._1.equalsIgnoreCase(header.name)) shouldEqual expected
+      responsePairs(header).filter(_._1.equalsIgnoreCase(header.name)) shouldEqual expected
+    }
 
     "omit modeled Upgrade from request initial fields" in {
       val pairs = requestPairs(upgrade, Connection("upgrade"), marker)
@@ -356,10 +471,14 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
     }
   }
 
-  private def pseudoHeaders(request: HttpRequest, connectionScheme: String, connectionAuthority: Uri.Authority)
-      : Map[String, AnyRef] = {
-    val rendering = new RequestRendering(ClientConnectionSettings(ConfigFactory.load("reference.conf")), NoLogging,
-      connectionScheme, connectionAuthority)
+  private def pseudoHeaders(
+      request: HttpRequest,
+      connectionScheme: String,
+      connectionAuthority: Uri.Authority,
+      sendAsteriskOptions: Boolean = false): Map[String, AnyRef] = {
+    val defaults = ClientConnectionSettings(ConfigFactory.load("reference.conf"))
+    val settings = defaults.withHttp2Settings(defaults.http2Settings.withSendAsteriskOptions(sendAsteriskOptions))
+    val rendering = new RequestRendering(settings, NoLogging, connectionScheme, connectionAuthority)
     rendering(request).initialHeaders.keyValuePairs.filter(_._1.startsWith(":")).toMap
   }
 

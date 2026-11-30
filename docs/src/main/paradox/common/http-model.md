@@ -186,7 +186,7 @@ The distinction of @scala[`Strict`]@java[`HttpEntityStrict`] and @scala[`Default
 both kinds of entities look the same.
 
 @scala[HttpEntity.Chunked]@java[HttpEntityChunked]
-: The model for HTTP/1.1 [chunked content](https://tools.ietf.org/html/rfc7230#section-4.1) (i.e. sent with `Transfer-Encoding: chunked`).
+: The model for HTTP/1.1 [chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1) (i.e. sent with `Transfer-Encoding: chunked`).
 The content length is unknown and the individual chunks are presented as a @scala[`Source[HttpEntity.ChunkStreamPart]`]@java[@apidoc[Source[ChunkStreamPart, ?]]].
 A `ChunkStreamPart` is either a non-empty @scala[`Chunk`]@java[chunk] or @scala[a `LastChunk`]@java[the empty last chunk] containing optional trailer headers.
 The stream consists of zero or more @scala[`Chunked`]@java[non-empty chunks] parts and can be terminated by an optional @scala[`LastChunk` part]@java[last chunk].
@@ -280,24 +280,27 @@ Generally this behavior should be in line with your expectations.
 
 ### Special processing for HEAD requests
 
-[RFC 7230](https://tools.ietf.org/html/rfc7230#section-3.3.3) defines very clear rules for the entity length of HTTP messages.
+Under the [HTTP/1.1 framing rules](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3), a response to
+`HEAD` or a response with status `1xx`, `204`, or `304` ends after the header section. It has no message body or
+trailers.
 
-Especially this rule requires special treatment in Apache Pekko HTTP:
+A HEAD response can still carry [`Content-Length`](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6) or
+[`Transfer-Encoding`](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1) metadata about the corresponding GET
+response. In Pekko HTTP, @scala[*HttpEntity.Default*]@java[*HttpEntityDefault*] and
+@scala[*HttpEntity.Chunked*]@java[*HttpEntityChunked*] can represent these headers without sending a body.
 
->
-Any response to a HEAD request and any response with a 1xx
-(Informational), 204 (No Content), or 304 (Not Modified) status
-code is always terminated by the first empty line after the
-header fields, regardless of the header fields present in the
-message, and thus cannot contain a message body.
+For an incoming HTTP/1.1 `200 OK` response to HEAD, a positive `Content-Length` is available through
+@scala[`entity.contentLengthOption`]@java[`entity.getContentLengthOption()`] without any body bytes.
+If that header is absent or explicitly zero, both cases produce an empty entity with length zero.
+An entity length of zero does not distinguish these two cases.
 
-Responses to HEAD requests introduce the complexity that *Content-Length* or *Transfer-Encoding* headers
-can be present but the entity is empty. This is modeled by allowing @scala[*HttpEntity.Default*]@java[*HttpEntityDefault*] and @scala[*HttpEntity.Chunked*]@java[*HttpEntityChunked*]
-to be used for HEAD responses with an empty data stream.
+An @scala[*HttpEntity.CloseDelimited*]@java[*HttpEntityCloseDelimited*] entity does not, by itself, cause the connection
+to close after a HEAD response. This allows a HEAD response without `Content-Length` on a persistent HTTP/1.1 connection.
 
-Also, when a HEAD response has an @scala[*HttpEntity.CloseDelimited*]@java[*HttpEntityCloseDelimited*] entity the Apache Pekko HTTP implementation will *not* close the
-connection after the response has been sent. This allows the sending of HEAD responses without *Content-Length*
-header across persistent HTTP connections.
+### Multipart form-data field names
+
+When reading a form-data body part, Pekko HTTP matches the `name` parameter of `Content-Disposition`
+case-insensitively. The parameter value is the form field name and retains its original case.
 
 ### Multipart form-data filenames
 
@@ -316,6 +319,10 @@ Apache Pekko HTTP contains a rich model of the most common HTTP headers. Parsing
 applications don't need to care for the actual syntax of headers. Headers not modelled explicitly are represented
 as a @apidoc[RawHeader], which is essentially a String/String name/value pair.
 
+When [`Accept`](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1) is explicitly added to the initial headers of
+a response, it advertises the media types preferred for the content of a subsequent request to the same resource.
+Pekko HTTP does not add this header to responses automatically.
+
 See these examples of how to deal with headers:
 
 Scala
@@ -324,7 +331,15 @@ Scala
 Java
 :   @@snip [ModelDocTest.java](/docs/src/test/java/docs/http/javadsl/ModelDocTest.java) { #headers }
 
+A modeled `Content-Disposition` retains the full spelling of a valid extension type. For example,
+`attachment-preview` is an extension, not the built-in `attachment` type. Complete built-in types still
+match case-insensitively. See [RFC 6266, section 4.1](https://www.rfc-editor.org/rfc/rfc6266.html#section-4.1).
+
 ## HTTP Headers
+
+A modeled `Content-Location` field can be sent in the initial headers of requests and responses.
+In a `PUT` request it can identify where the enclosed content was originally obtained. It does not
+change the request target or semantics. See [RFC 9110, Section 8.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.7).
 
 When the Apache Pekko HTTP server receives an HTTP request it tries to parse all its headers into their respective
 model classes. Independently of whether this succeeds or not, the HTTP layer will
@@ -332,11 +347,30 @@ always pass on all received headers to the application. Unknown headers as well 
 to the header parser) will be made available as @apidoc[RawHeader] instances. For the ones exhibiting parsing errors a
 warning message is logged depending on the value of the `illegal-header-warnings` config setting.
 
+When forwarding modeled `ETag`, `If-Match`, `If-None-Match`, and `If-Range` headers, Pekko HTTP preserves literal
+backslashes in valid opaque entity tags. An opaque tag is not a quoted string with escape sequences. Origin servers
+should still avoid generating tags with backslashes for compatibility with older recipients, as recommended in
+[RFC 9110, Section 8.8.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3).
+
 When parsing an obsolete RFC 850 HTTP date, Pekko HTTP interprets its two-digit year against the current UTC
 time: if the resolved time would be more than 50 years ahead, it uses the preceding century, as specified in
 [RFC 9110, Section 5.6.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7). This does not change
 the two-digit year rule for `Set-Cookie` expiry dates. In its supported `Set-Cookie` expiry date formats, Apache Pekko
 HTTP accepts full English month names and abbreviations case-insensitively. This does not change other HTTP date parsing.
+
+Pekko HTTP matches modeled `Cache-Control` directive names case-insensitively, as specified in
+[RFC 9111, Section 5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2).
+It renders modeled names in lowercase and preserves the spelling of unmodeled directive names.
+
+Pekko HTTP accepts quoted decimal arguments when receiving modeled `max-age`, `s-maxage`, `max-stale`, and
+`min-fresh` directives for interoperability. It still renders their numeric arguments as unquoted tokens, as required
+for senders by [RFC 9111, Section 5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2).
+
+[Content-Language](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.5) describes the intended audience
+of a representation. With modeled header parsing enabled, read its ordered language tags through
+@scala[`message.headers[T]`, with the modeled `Content-Language` as the type]@java[`message.getHeaders(ContentLanguage.class)`].
+Each field line remains a separate header; an empty field has an empty tag list, and an absent field is not synthesized.
+The original spelling of each tag is retained. It is not a language preference list like `Accept-Language`.
 
 Some headers have special status in HTTP and are therefore treated differently from "regular" headers:
 
@@ -358,6 +392,8 @@ Content-Length
 be part of a message's `header` sequence.
 Similarly, a `Content-Length` header instance that is explicitly added to the `headers` of a request or
 response will not be rendered onto the wire and trigger a warning being logged instead!
+For an empty HTTP/1.x `204 No Content` response, the renderer does not generate `Content-Length`, even if the
+request uses a custom method that normally permits it ([RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)).
 
 Server
 : A `Server` header is usually added automatically to any response and its value can be configured via the
@@ -371,13 +407,21 @@ custom one by adding it to the request's `header` sequence.
 
 Date
 : The @apidoc[Date] response header is added automatically but can be overridden by supplying it manually.
+  In HTTP/1.1 and HTTP/2 server responses, when the cached `Date` is earlier than a modeled `Last-Modified`,
+  an automatically generated `Date` is sampled again at render time. An application-supplied `Date` and
+  `Last-Modified` are left unchanged.
 
 Connection
 : On the server-side Apache Pekko HTTP watches for explicitly added `Connection: close` response headers and as such honors
 the potential wish of the application to close the connection after the respective response has been sent out.
+An explicit `Connection: close` on the request also takes precedence over a response's `Connection: keep-alive`.
+The server sends the final response with `Connection: close` and then closes the connection, as described in
+[RFC 9112 §9.6](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6).
+If an HTTP/1.0 request lists both `close` and `keep-alive`, `close` takes precedence.
+This does not change the HTTP/1.0 behavior when the request merely has no keep-alive option and does not explicitly ask to close.
 The actual logic for determining whether to close the connection is quite involved. It takes into account the
 request's method, protocol and potential @apidoc[Connection] header as well as the response's protocol, entity and
-potential @apidoc[Connection] header. See @github[this test](/http-core/src/test/scala/org/apache/pekko/http/impl/engine/rendering/ResponseRendererSpec.scala) { #connection-header-table } for a full table of what happens when.
+potential @apidoc[Connection] header. The @github[renderer tests](/http-core/src/test/scala/org/apache/pekko/http/impl/engine/rendering/ResponseRendererSpec.scala) { #connection-header-table } cover selected combinations.
 
 Strict-Transport-Security
 : HTTP Strict Transport Security (HSTS) is a web security policy mechanism which is communicated by the
@@ -387,6 +431,11 @@ plain HTTP connection. The user can see that the connection is insecure, but cru
 whether the connection should be secure. HSTS addresses this problem by informing the browser that connections to the
 site should always use TLS/SSL. See also [RFC 6797](https://tools.ietf.org/html/rfc6797).
 
+
+### Extended Content-Disposition filenames
+
+When parsing `Content-Disposition`, Pekko HTTP allows spaces and horizontal tabs between a complete `filename*` value
+and the semicolon before the next parameter. This whitespace is not part of the filename.
 
 <a id="custom-headers"></a>
 ## Custom Headers

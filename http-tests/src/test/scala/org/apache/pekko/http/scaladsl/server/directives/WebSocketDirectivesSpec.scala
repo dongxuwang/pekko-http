@@ -19,7 +19,14 @@ import org.apache.pekko
 import pekko.http.impl.engine.server.InternalCustomHeader
 import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
-import pekko.http.scaladsl.model.headers.{ `Sec-WebSocket-Protocol`, Upgrade, UpgradeProtocol }
+import pekko.http.scaladsl.model.headers.{
+  HttpOrigin,
+  HttpOriginRange,
+  Origin,
+  `Sec-WebSocket-Protocol`,
+  Upgrade,
+  UpgradeProtocol
+}
 import pekko.http.scaladsl.model.ws._
 import pekko.http.scaladsl.server.{
   ExpectedWebSocketRequestRejection,
@@ -34,6 +41,8 @@ import pekko.util.ByteString
 
 class WebSocketDirectivesSpec extends RoutingSpec {
   "the handleWebSocketMessages directive" should {
+    import pekko.http.scaladsl.model.headers.`Sec-WebSocket-Version`
+
     "handle websocket requests" in {
       val wsClient = WSProbe()
 
@@ -53,6 +62,23 @@ class WebSocketDirectivesSpec extends RoutingSpec {
         wsClient.expectCompletion()
       }
     }
+    "allow a configured same-origin WebSocket upgrade" in {
+      val origin = HttpOrigin("https://example.com")
+      val wsClient = WSProbe()
+      val route = checkSameOrigin(HttpOriginRange(origin)) {
+        handleWebSocketMessages(echo)
+      }
+
+      WS("https://example.com/echo", wsClient.flow).addHeader(Origin(origin)) ~> route ~> check {
+        status shouldEqual StatusCodes.SwitchingProtocols
+        isWebSocketUpgrade shouldEqual true
+        wsClient.sendMessage("hello")
+        wsClient.expectMessage("hello")
+        wsClient.sendCompletion()
+        wsClient.expectCompletion()
+      }
+    }
+
     "pass the outbound compression selector to the WebSocket upgrade" in {
       var selectedSubprotocol = Option.empty[Option[String]]
       var compressionDecision = Option.empty[Boolean]
@@ -95,10 +121,10 @@ class WebSocketDirectivesSpec extends RoutingSpec {
       selectedSubprotocol shouldEqual Some(Some("echo"))
       compressionDecision shouldEqual Some(true)
     }
-    "choose subprotocol from offered ones" in {
+    "prefer the first matching route over the client's subprotocol order" in {
       val wsClient = WSProbe()
 
-      WS("http://localhost/", wsClient.flow, List("other", "echo", "greeter")) ~> websocketMultipleProtocolRoute ~>
+      WS("http://localhost/", wsClient.flow, List("other", "greeter", "echo")) ~> websocketMultipleProtocolRoute ~>
       check {
         expectWebSocketUpgradeWithProtocol { protocol =>
           protocol shouldEqual "echo"
@@ -159,6 +185,20 @@ class WebSocketDirectivesSpec extends RoutingSpec {
         header[`Sec-WebSocket-Protocol`].get.protocols.toSet shouldEqual Set("greeter", "echo")
       }
     }
+    "fall back to a WebSocket route without a subprotocol when none match" in {
+      val wsClient = WSProbe()
+      val route = websocketMultipleProtocolRoute ~ websocketRoute
+
+      WS("http://localhost/", wsClient.flow, List("other")) ~> route ~> check {
+        isWebSocketUpgrade shouldEqual true
+        header[`Sec-WebSocket-Protocol`] shouldBe empty
+
+        wsClient.sendMessage("Peter")
+        wsClient.expectMessage("Hello Peter!")
+        wsClient.sendCompletion()
+        wsClient.expectCompletion()
+      }
+    }
     "reject non-websocket requests" in {
       Get("http://localhost/") ~> websocketRoute ~> check {
         rejection shouldEqual ExpectedWebSocketRequestRejection
@@ -167,8 +207,56 @@ class WebSocketDirectivesSpec extends RoutingSpec {
       Get("http://localhost/") ~> Route.seal(websocketRoute) ~> check {
         status shouldEqual StatusCodes.BadRequest
         responseAs[String] shouldEqual "Expected WebSocket Upgrade request"
+        header[`Sec-WebSocket-Version`] shouldEqual None
       }
     }
+    "advertise the supported version when an ordinary WebSocket offer uses an unsupported version" in {
+      unsupportedVersionRequest ~> Route.seal(websocketRoute) ~> check {
+        status shouldEqual StatusCodes.BadRequest
+        responseAs[String] shouldEqual "Expected WebSocket Upgrade request"
+        header[`Sec-WebSocket-Version`].map(_.versions) shouldEqual Some(Seq(13))
+      }
+    }
+    "advertise the supported version when websocket is in a later Upgrade field" in {
+      val request = unsupportedVersionRequest
+      val firstUpgrade = Upgrade(UpgradeProtocol("IRC") :: Nil)
+      request.withHeaders(firstUpgrade +: request.headers) ~> Route.seal(websocketRoute) ~> check {
+        status shouldEqual StatusCodes.BadRequest
+        header[`Sec-WebSocket-Version`].map(_.versions) shouldEqual Some(Seq(13))
+      }
+    }
+    "let a sibling HTTP route handle an unsupported WebSocket version offer" in {
+      val route = websocketRoute ~ complete("ordinary HTTP response")
+      unsupportedVersionRequest ~> Route.seal(route) ~> check {
+        status shouldEqual StatusCodes.OK
+        responseAs[String] shouldEqual "ordinary HTTP response"
+        header[`Sec-WebSocket-Version`] shouldEqual None
+      }
+    }
+    "let a custom rejection handler respond to an unsupported WebSocket version offer" in {
+      import pekko.http.scaladsl.server.RejectionHandler
+
+      val handler = RejectionHandler.newBuilder().handle {
+        case ExpectedWebSocketRequestRejection => complete((StatusCodes.BadRequest, "custom WebSocket response"))
+      }.result()
+      unsupportedVersionRequest ~> handleRejections(handler)(websocketRoute) ~> check {
+        status shouldEqual StatusCodes.BadRequest
+        responseAs[String] shouldEqual "custom WebSocket response"
+        header[`Sec-WebSocket-Version`] shouldEqual None
+      }
+    }
+  }
+
+  private def unsupportedVersionRequest: HttpRequest = {
+    import pekko.http.impl.engine.ws.Handshake
+    import pekko.http.scaladsl.model.headers.{ `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, Host }
+
+    Get("http://localhost/").withHeaders(List(
+      Host("localhost"),
+      Handshake.UpgradeHeader,
+      Handshake.ConnectionUpgradeHeader,
+      `Sec-WebSocket-Key`(new Array[Byte](16)),
+      `Sec-WebSocket-Version`(Seq(8))))
   }
 
   def websocketRoute = handleWebSocketMessages(greeter)

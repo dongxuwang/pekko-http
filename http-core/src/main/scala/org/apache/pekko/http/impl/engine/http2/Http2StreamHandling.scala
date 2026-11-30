@@ -114,12 +114,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /**
    * The "last peer-initiated stream that was or might be processed on the sending endpoint in this connection"
    *
-   * @see http://httpwg.org/specs/rfc7540.html#rfc.section.6.8
+   * @see https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8
    */
   def lastStreamId(): Int = largestIncomingStreamId
 
   private var maxConcurrentStreams = Http2Protocol.InitialMaxConcurrentStreams
-  def setMaxConcurrentStreams(newValue: Int): Unit = maxConcurrentStreams = newValue
+  def setMaxConcurrentStreams(newValue: Int): Unit =
+    // RFC 9113 permits an unsigned 32-bit value. The upper half of that range arrives as a negative Int
+    // and is effectively unbounded for the nonnegative Int active-stream count.
+    maxConcurrentStreams = if (newValue < 0) Int.MaxValue else newValue
 
   /**
    * @return true if the number of outgoing Active streams (Active includes Open
@@ -130,6 +133,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     // of Open, HalfClosed) so using the `size` works fine to compute the capacity
     activeStreamCount() < maxConcurrentStreams
   }
+
+  def isClientReadClosed: Boolean
 
   /** Called when all streams in StreamHandling buffers are closed and the stage is completing. */
   def onAllStreamsClosed(): Unit
@@ -161,12 +166,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
-    // a response to a HEAD request must not carry content (RFC 9110 section 9.3.2); the headers are sent unchanged
-    // so that the peer still learns the `content-length` it would have received for a GET
+    // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
+    // representation length a GET would have received (section 8.6).
     val stream =
-      if (headRequestStreamIds.remove(outgoing.streamId) && outgoing.hasEntity) {
-        outgoing.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
-        outgoing.withoutData
+      if (headRequestStreamIds.remove(outgoing.streamId)) {
+        val headResponse =
+          if (outgoing.hasEntity) {
+            outgoing.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
+            outgoing.withoutData
+          } else outgoing
+        omitZeroHeadContentLength(headResponse)
       } else outgoing
 
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
@@ -180,11 +189,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         val outStream = OutStream(stream)
         updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes),
           "handleOutgoingCreated")
+        // A strict empty entity has no DATA to schedule and no upstream completion callback to send its trailers.
+        outStream.endStreamIfPossible().foreach { frame =>
+          multiplexer.pushControlFrame(frame)
+          handleOutgoingEnded(stream.streamId)
+        }
       }
     } else
       // stream was cancelled by peer before our response was ready
       stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
 
+  }
+
+  private def omitZeroHeadContentLength(outgoing: Http2SubStream): Http2SubStream = {
+    val headers = outgoing.initialHeaders
+    val pairs = headers.keyValuePairs
+    // Like HTTP/1.1, omit a synthesized zero: even an empty entity with a content type might be a placeholder.
+    val zeroIndex = pairs.indexWhere { case (name, value) => name == "content-length" && value == "0" }
+    if (zeroIndex < 0) outgoing
+    else outgoing.copy(initialHeaders = headers.copy(keyValuePairs = pairs.patch(zeroIndex, Nil, 1)))
   }
 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
@@ -290,14 +313,36 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     ret
   }
 
+  /** Retain only complete incoming client entities and report whether a request had no final response. */
+  def retainCompletedClientEntities(): Boolean = {
+    var unanswered = false
+    streamStates.keys.toVector.foreach { id =>
+      updateState(id.toInt,
+        {
+          case receiving: ReceivingDataWithBuffer if receiving.canDrainAfterClientReadClosed =>
+            receiving.finishSendingForClientReadClosed()
+          case state =>
+            state match {
+              case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream => unanswered = true
+              case _                                                           =>
+            }
+            state.shutdown()
+            Closed
+        }, "retainCompletedClientEntities")
+    }
+    unanswered
+  }
+
+  /** Release a retained stream whose response was still queued when the client response outlet was cancelled. */
+  def discardUndeliveredClientEntity(streamId: Int): Unit = streamStates.getOrNull(streamId) match {
+    case retained: HalfClosedLocal =>
+      retained.shutdown()
+      streamClosed(streamId)
+    case _ =>
+  }
+
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
-
-  /** Fail open incoming entity outlets on client read EOF, without changing upload lifecycle. */
-  def failOpenIncomingEntities(): Unit = streamStates.valuesIterator.foreach {
-    case receiving: ReceivingDataWithBuffer => receiving.failOpenIncomingEntity()
-    case _                                  => ()
-  }
 
   def resetStream(streamId: Int, errorCode: ErrorCode): Unit = {
     // Hand the RST_STREAM to the multiplexer first: closing the last stream can complete the connection once all
@@ -535,6 +580,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   trait Sending extends StreamState { self: Product =>
     protected def outStream: OutStream
 
+    final def cancelSending(): Unit = outStream.cancelStream()
+
     override def pullNextFrame(maxSize: Int): (StreamState, PullFrameResult) = {
       val frame = outStream.nextFrame(maxSize)
 
@@ -706,7 +753,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     self: Product =>
     protected def buffer: IncomingStreamBuffer
 
-    final def failOpenIncomingEntity(): Unit = if (!buffer.isDone) buffer.shutdown()
+    // A reset or downstream cancellation can also mark the buffer closed, but closes its outlet as well.
+    final def canDrainAfterClientReadClosed: Boolean = buffer.receivedEndStream && !buffer.isDone
+
+    final def finishSendingForClientReadClosed(): StreamState = {
+      this match {
+        case sending: Sending => sending.cancelSending()
+        case _                =>
+      }
+      HalfClosedLocal(buffer)
+    }
 
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       buffer.onDataFrame(dataFrame)
@@ -827,7 +883,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     def onPull(): Unit = incomingStreamPulled(streamId)
     override def onDownstreamFinish(cause: Throwable): Unit = {
       debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
-      multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
+      // For a client that is draining after read EOF, the writer has already been retired.
+      if (!isClientReadClosed) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
       wasClosed = true
       discardBuffer()
       trailingHeaders = None
@@ -846,6 +903,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     def isDone: Boolean = outlet.isClosed
+    def receivedEndStream: Boolean = wasClosed
 
     def onDataFrame(data: DataFrame): Unit =
       if (wasClosed) {
@@ -894,7 +952,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
         debug(
           s"Dispatched chunk of $dataSize for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
-        updateWindows()
+        if (!isClientReadClosed) updateWindows()
       }
       if (buffer.isEmpty && wasClosed) {
         trailingHeaders match {

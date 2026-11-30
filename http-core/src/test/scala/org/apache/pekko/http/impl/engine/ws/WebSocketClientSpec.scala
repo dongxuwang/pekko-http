@@ -15,16 +15,20 @@ package org.apache.pekko.http.impl.engine.ws
 
 import java.util.Random
 import java.util.concurrent.TimeoutException
+import java.util.zip.{ Deflater, Inflater }
 
 import com.typesafe.config.ConfigFactory
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ActorSystem
+import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestRenderingContext }
+import pekko.http.impl.settings.WebSocketCompressionSettingsImpl
 import pekko.http.scaladsl.model.ws.{ InvalidUpgradeResponse, WebSocketUpgradeResponse }
-import pekko.stream.{ ClosedShape, SystemMaterializer }
+import pekko.stream.{ ClosedShape, Materializer, SystemMaterializer }
 import pekko.stream.TLSProtocol._
 
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.Http
@@ -35,6 +39,7 @@ import pekko.http.scaladsl.model.headers.{
   `Sec-WebSocket-Protocol`,
   `Sec-WebSocket-Version`,
   `User-Agent`,
+  Host,
   HttpOrigin,
   Origin,
   ProductVersion,
@@ -92,6 +97,26 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    "read a fresh 16-byte nonce for each opening handshake request" in {
+      val nonces = Vector(Array.fill[Byte](16)(1), Array.fill[Byte](16)(-1))
+      val encoder = java.util.Base64.getEncoder
+      var nonceReads = 0
+      val random = new Random(0) {
+        override def nextBytes(bytes: Array[Byte]): Unit = {
+          bytes.length shouldBe 16
+          val nonce = nonces(nonceReads)
+          System.arraycopy(nonce, 0, bytes, 0, nonce.length)
+          nonceReads += 1
+        }
+      }
+
+      nonces.zipWithIndex.foreach { case (nonce, index) =>
+        val (request, _) = Handshake.Client.buildRequest(target, Nil, Nil, random)
+        nonceReads shouldBe (index + 1)
+        request.header[`Sec-WebSocket-Key`].map(_.value) shouldBe Some(encoder.encodeToString(nonce))
+      }
+    }
+
     "send the caller's Origin header when establishing a WebSocket connection" in new TestSetup with ClientEchoes {
       override def clientLayer: Http.WebSocketClientLayer =
         Http(system).webSocketClientLayer(
@@ -115,6 +140,38 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       expectMaskedCloseFrame(Protocol.CloseCodes.Regular)
       closeNetworkInput()
       expectNetworkClose()
+    }
+
+    Seq(
+      ("ws", 80, "example.org"),
+      ("ws", 443, "example.org:443"),
+      ("wss", 443, "example.org"),
+      ("wss", 80, "example.org:80")).foreach { case (scheme, port, host) =>
+      s"render the generated Host for $scheme://example.org:$port/ws" in {
+        // Parsing a URI string would remove the default port before the client sees it.
+        val target = Uri(
+          scheme = scheme,
+          authority = Uri.Authority(Uri.Host("example.org"), port),
+          path = Uri.Path("/ws"))
+        target.authority.port shouldBe port
+
+        Utils.assertAllStagesStopped {
+          new TestSetup with ClientProbes {
+            override def targetUri: Uri = target
+            try {
+              val expected = UpgradeRequestBytes.utf8String.replace("Host: example.org", s"Host: $host")
+              expectWireData(ByteString(expected))
+              sendWireData(UpgradeResponseBytes)
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+            } finally {
+              messagesOut.sendComplete()
+              messagesIn.cancel()
+              netOut.cancel()
+              netIn.sendComplete()
+            }
+          }
+        }
+      }
     }
 
     "send the caller's Connection option when establishing a WebSocket connection" in {
@@ -155,6 +212,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
     Seq(
       "ws://example.org/path%20with%20spaces?q=two%20words" -> "/path%20with%20spaces?q=two%20words",
+      "ws://example.org/.well-known/example" -> "/.well-known/example",
       "ws://example.org" -> "/",
       "ws://example.org?q=two%20words" -> "/?q=two%20words").foreach { case (uri, target) =>
       s"render the handshake resource name for $uri" in {
@@ -174,6 +232,20 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
             }
           }
         }
+      }
+    }
+
+    Seq(
+      "ws://example.org/ws?" -> "/ws",
+      "ws://example.org?" -> "/",
+      "ws://example.org/ws?q=" -> "/ws?q=",
+      "ws://example.org?q=two%20words" -> "/?q=two%20words").foreach { case (uriString, expectedTarget) =>
+      s"render the generated WebSocket request target for $uriString" in {
+        val uri = Uri(uriString)
+        val (request, _) = Handshake.Client.buildRequest(uri, Nil, Nil, new Random(0))
+        val context = RequestRenderingContext(request, Host(uri.authority.normalizedFor(uri.scheme)))
+        val rendered = HttpRequestRendererFactory.renderStrict(context, ClientConnectionSettings(system), system.log)
+        rendered.utf8String.linesIterator.next() shouldBe s"GET $expectedTarget HTTP/1.1"
       }
     }
 
@@ -219,6 +291,33 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    "expose separate Set-Cookie fields after a successful upgrade" in {
+      import pekko.http.scaladsl.model.headers.{ `Set-Cookie`, HttpCookie }
+
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          try {
+            expectWireData(UpgradeRequestBytes)
+            messagesIn.request(1)
+            val fields = ByteString("Set-Cookie: theme=dark; Path=/\r\nSet-Cookie: layout=wide; Path=/\r\n\r\n")
+            // Add the two field lines before the successful response fixture's terminating blank line.
+            sendWireData(UpgradeResponseBytes.dropRight("\r\n".length) ++ fields)
+
+            val upgrade = response.awaitResult(1.second.dilated)
+            upgrade shouldBe a[ValidUpgrade]
+            upgrade.response.headers.filter(_.is("set-cookie")) should contain theSameElementsAs List(
+              `Set-Cookie`(HttpCookie("theme", "dark", path = Some("/"))),
+              `Set-Cookie`(HttpCookie("layout", "wide", path = Some("/"))))
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netOut.cancel()
+            closeNetworkInput()
+          }
+        }
+      }
+    }
+
     "time out the opening handshake only after dispatching its request" in {
       Utils.assertAllStagesStopped {
         new TestSetup with ClientProbes {
@@ -250,32 +349,72 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
-    "complete the opening handshake result when cancelled before dispatch" in {
-      Utils.assertAllStagesStopped {
-        val defaults = ClientConnectionSettings(system)
-        val settings = defaults.withWebsocketSettings(defaults.websocketSettings.withOpeningTimeout(1.minute))
+    Seq(
+      "complete the opening handshake result when cancelled before dispatch" -> false,
+      "complete the opening handshake result when cancelled after dispatch without an opening timeout" -> true)
+      .foreach { case (description, afterDispatch) =>
+        description in {
+          Utils.assertAllStagesStopped {
+            val defaults = ClientConnectionSettings(system)
+            val settings =
+              if (afterDispatch) defaults
+              else defaults.withWebsocketSettings(defaults.websocketSettings.withOpeningTimeout(1.minute))
+            val handshake =
+              WebSocketClientBlueprint.handshake(WebSocketRequest("ws://example.org/ws"), settings, system.log)
+            val incoming = TestPublisher.probe[ByteString]()
+            val application = TestSubscriber.probe[ByteString]()
+            val network = TestSubscriber.probe[ByteString]()
+            val result = RunnableGraph.fromGraph(GraphDSL.createGraph(handshake) { implicit b => stage =>
+              import GraphDSL.Implicits._
+              Source.fromPublisher(incoming) ~> stage.in1
+              stage.out1                     ~> Sink.fromSubscriber(application)
+              Source.maybe[ByteString]       ~> stage.in2
+              stage.out2                     ~> Sink.fromSubscriber(network)
+              ClosedShape
+            }).run()
+
+            network.ensureSubscription()
+            try {
+              if (afterDispatch) {
+                settings.websocketSettings.openingTimeout shouldBe Duration.Inf
+                network.requestNext().utf8String should startWith("GET /ws HTTP/1.1\r\n")
+              }
+              // Do not respond or close the input: the handshake is ended by downstream cancellation alone.
+              result.isCompleted shouldBe false
+              application.cancel()
+              incoming.expectCancellation()
+              result.failed.awaitResult(3.seconds.dilated).getMessage should include("cancelled before completion")
+            } finally network.cancel()
+          }
+        }
+      }
+
+    "complete the opening handshake result when its materializer shuts down without an opening timeout" in {
+      val settings = ClientConnectionSettings(system)
+      settings.websocketSettings.openingTimeout shouldBe Duration.Inf
+      val materializer = Materializer(system)
+      try {
         val handshake =
           WebSocketClientBlueprint.handshake(WebSocketRequest("ws://example.org/ws"), settings, system.log)
-        val incoming = TestPublisher.probe[ByteString]()
-        val application = TestSubscriber.probe[ByteString]()
-        val network = TestSubscriber.probe[ByteString]()
+        val requestDispatched = Promise[ByteString]()
+        val networkOut = Sink.foreach[ByteString](bytes => requestDispatched.success(bytes))
+
+        // Keep the graph fused so shutdown stops the stage directly, without a peer signal.
         val result = RunnableGraph.fromGraph(GraphDSL.createGraph(handshake) { implicit b => stage =>
           import GraphDSL.Implicits._
-          Source.fromPublisher(incoming) ~> stage.in1
-          stage.out1                     ~> Sink.fromSubscriber(application)
-          Source.maybe[ByteString]       ~> stage.in2
-          stage.out2                     ~> Sink.fromSubscriber(network)
+          Source.maybe[ByteString] ~> stage.in1
+          stage.out1               ~> Sink.ignore
+          Source.maybe[ByteString] ~> stage.in2
+          stage.out2               ~> networkOut
           ClosedShape
-        }).run()
+        }).run()(materializer)
 
-        network.ensureSubscription()
-        try {
-          // The network has not requested an opening handshake, so the deadline cannot fire.
-          application.cancel()
-          result.failed.awaitResult(3.seconds.dilated).getMessage should include("cancelled before completion")
-          incoming.expectCancellation()
-        } finally network.cancel()
-      }
+        requestDispatched.future.awaitResult(3.seconds.dilated).utf8String should startWith("GET /ws HTTP/1.1\r\n")
+        result.isCompleted shouldBe false
+        materializer.shutdown()
+        val failure = result.failed.awaitResult(3.seconds.dilated)
+        failure.getMessage shouldBe "WebSocket opening handshake stopped before completion."
+      } finally materializer.shutdown()
     }
 
     "retain the HTTP rejection with a configured opening handshake timeout" in {
@@ -414,6 +553,44 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    "acknowledge a normal server close with its UTF-8 reason" in {
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          override def settings = {
+            val defaults = super.settings
+            // The test should finish from the server's transport closure, not the fallback deadline.
+            defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(1.hour))
+          }
+
+          try {
+            expectWireData(UpgradeRequestBytes)
+            messagesIn.request(1)
+            sendWireData(UpgradeResponseBytes)
+            response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+            val code = Protocol.CloseCodes.Regular
+            val reason = "Ferm\u00e9"
+            sendWireData(WSTestUtils.closeFrame(code, mask = false, msg = reason))
+            messagesIn.expectComplete()
+            messagesOut.sendComplete()
+
+            // RFC 6455 requires a Close reply; preserving the reason is existing Pekko HTTP behavior.
+            val reply = WSTestUtils.closeFrameData(code, ByteString(reason, "UTF-8"))
+            expectMaskedFrameOnNetwork(Protocol.Opcode.Close, reply, fin = true)
+            expectNoWireData()
+
+            closeNetworkInput()
+            expectNetworkClose()
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netIn.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+    }
+
     "exchange text with a configured graceful-close wait" in new EstablishedConnectionSetup with ClientEchoes {
       override def settings: ClientConnectionSettings = {
         val defaults = super.settings
@@ -436,6 +613,34 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
       sendWSFrame(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
       expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
+    }
+
+    "establish connection with mixed-case response field names" in {
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          try {
+            expectWireData(UpgradeRequestBytes)
+            sendWireData("""HTTP/1.1 101 Switching Protocols
+                           |uPgRaDe: websocket
+                           |sEc-WeBsOcKeT-aCcEpT: ujmZX4KXZqjwy6vi1aQFH5p4Ygk=
+                           |Server: pekko-http/test
+                           |Sec-WebSocket-Version: 13
+                           |cOnNeCtIoN: upgrade
+                           |
+                           |""")
+            response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+            messagesIn.request(1)
+            sendWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+            messagesIn.expectNext(TextMessage("hello"))
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netOut.cancel()
+            netIn.sendComplete()
+          }
+        }
+      }
     }
 
     Seq(
@@ -471,6 +676,47 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
       sendWSFrame(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
       expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
+    }
+
+    "read both offered extensions from combined and split response fields" in {
+      val names = Vector("x-test-one", "x-test-two")
+      def extensionHeader(value: String): `Sec-WebSocket-Extensions` =
+        HttpHeader.parse("Sec-WebSocket-Extensions", value) match {
+          case HttpHeader.ParsingResult.Ok(header: `Sec-WebSocket-Extensions`, Nil) => header
+          case other                                                                => fail(s"Expected a modeled WebSocket extensions header, got $other")
+        }
+
+      val combined = extensionHeader(names.mkString(", "))
+      val (request, key) = Handshake.Client.buildRequest(target, Seq(combined), Nil, new Random(0))
+      val offeredNames = Handshake.Client.extensionNames(request.headers)
+      val expectedNames = names.toSet
+      offeredNames shouldBe expectedNames
+
+      val accept = pekko.http.scaladsl.model.headers.`Sec-WebSocket-Accept`.forKey(key)
+      val baseHeaders = Seq(Handshake.UpgradeHeader, Handshake.ConnectionUpgradeHeader, accept)
+      val layouts = Seq("combined" -> Seq(combined), "split" -> names.map(extensionHeader))
+      for ((layout, extensionHeaders) <- layouts) {
+        withClue(s"$layout response extension fields: ") {
+          val response = pekko.http.scaladsl.model.HttpResponse(
+            status = pekko.http.scaladsl.model.StatusCodes.SwitchingProtocols,
+            headers = baseHeaders ++ extensionHeaders)
+          Handshake.Client.extensionNames(response.headers) shouldBe expectedNames
+          val checkedNames = Set.newBuilder[String]
+          // Observe actual validation lookups without changing the offer set's answers.
+          val observedOffers = new scala.collection.immutable.AbstractSet[String] {
+            override def contains(name: String): Boolean = {
+              checkedNames += name
+              offeredNames.contains(name)
+            }
+            override def iterator: Iterator[String] = offeredNames.iterator
+            override def incl(name: String): Set[String] = offeredNames.incl(name)
+            override def excl(name: String): Set[String] = offeredNames.excl(name)
+          }
+          Handshake.Client.validateResponse(response, Nil, key, observedOffers) shouldBe
+          Right(Handshake.Client.NegotiatedWebSocketSettings(None))
+          checkedNames.result() shouldBe expectedNames
+        }
+      }
     }
 
     for ((extensionValue, label) <- Seq("" -> "empty", " \t " -> "whitespace-only")) {
@@ -513,6 +759,340 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
         sendWSFrame(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
         expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
+      }
+    }
+
+    "negotiate managed client compression when enabled" should {
+      abstract class CompressionSetup extends TestSetup with ClientProbes {
+        override def settings: ClientConnectionSettings =
+          ClientConnectionSettings("pekko.http.client.websocket.compression.enabled = on")
+            .withUserAgentHeader(Some(`User-Agent`(List(ProductVersion("pekko-http", "test")))))
+            .withWebsocketRandomFactory(() => random)
+
+        def expectOffer(extension: String): Unit =
+          expectWireData(ByteString(UpgradeRequestBytes.utf8String.replace(
+            "Host: example.org", s"Sec-WebSocket-Extensions: $extension\r\nHost: example.org")))
+
+        def withSelectedExtension(extension: String): ByteString =
+          ByteString(UpgradeResponseBytes.utf8String.replace(
+            "Connection: upgrade", s"Sec-WebSocket-Extensions: $extension\r\nConnection: upgrade"))
+
+        def compressedText(hex: String): ByteString = {
+          val payload = ByteString.fromArray(hex.grouped(2).map(Integer.parseInt(_, 16).toByte).toArray)
+          ByteString(0xC1.toByte, payload.length.toByte) ++ payload
+        }
+
+        def expectCompressedClientText(text: String, inflater: Inflater): Unit = {
+          val header = expectBytes(2)
+          header(0) shouldBe 0xC1.toByte // FIN, RSV1, text
+          (header(1) & 0x80) shouldBe 0x80
+          val key = expectBytes(4)
+          val payload = expectBytes(header(1) & 0x7F)
+          val unmasked = payload.zipWithIndex.map { case (b, i) => (b ^ key(i % 4)).toByte }.toArray
+          inflater.setInput(unmasked ++ Array[Byte](0, 0, -1, -1))
+          val decoded = new Array[Byte](1024)
+          val count = inflater.inflate(decoded)
+          ByteString.fromArray(decoded, 0, count).utf8String shouldBe text
+        }
+
+        def cleanup(): Unit = {
+          messagesOut.sendComplete()
+          messagesIn.cancel()
+          netOut.cancel()
+          netIn.sendComplete()
+        }
+      }
+
+      "process a compressed frame coalesced with the 101 and compress before applying the client mask" in {
+        val firstText = "hello from the server! " * 8
+        val secondText = "second server message! " * 7
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            override def settings: ClientConnectionSettings = {
+              // Permit each existing message individually, including a message exactly at the configured limit.
+              val defaults = ClientConnectionSettings(system)
+                .withUserAgentHeader(Some(`User-Agent`(List(ProductVersion("pekko-http", "test")))))
+                .withWebsocketRandomFactory(() => random)
+              defaults.withWebsocketSettings(
+                defaults.websocketSettings.withClientCompressionSettings(firstText.length.toLong, 3)
+                  .withClientCompressionEnabled(true).withOpeningTimeout(10.seconds.dilated))
+            }
+
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(2)
+              // Independently generated with Python zlib compressobj(wbits=-12), Z_SYNC_FLUSH,
+              // dropping the final four octets. A new compressor supplies each server message.
+              val extension =
+                "permessage-deflate; server_max_window_bits=12; server_no_context_takeover; client_no_context_takeover"
+              sendWireData(withSelectedExtension(extension) ++
+                compressedText("ca48cdc9c957482bcacf5528c94855284e2d2a4b2d5254c818ecc20000"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+              messagesIn.expectNext(TextMessage(firstText))
+              sendWireData(compressedText("2a4e4dcecf4b51284e2d2a4b2d52c84d2d2e4e4c4f5504f2078b3000"))
+              messagesIn.expectNext(TextMessage(secondText))
+
+              val text = "a repeated client message with a reusable dictionary " * 8
+              for (_ <- 1 to 2) {
+                messagesOut.sendNext(TextMessage(text))
+                // A fresh independent inflater for each emitted message also checks client_no_context_takeover.
+                val inflater = new Inflater(true)
+                try expectCompressedClientText(text, inflater)
+                finally inflater.end()
+              }
+            } finally cleanup()
+          }
+        }
+      }
+
+      "close when a compressed server message exceeds the configured client allocation limit" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            override def settings: ClientConnectionSettings = {
+              val defaults = super.settings
+              defaults.withWebsocketSettings(
+                defaults.websocketSettings.withClientCompressionSettings(4L, 3).withOpeningTimeout(10.seconds.dilated))
+            }
+
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(2)
+              sendWireData(withSelectedExtension("permessage-deflate; server_no_context_takeover"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+              // Independent raw DEFLATE encodings of "abcd" and "vwxyz", with no shared context.
+              sendWireData(compressedText("4a4c4a4e0100"))
+              messagesIn.expectNext(TextMessage("abcd"))
+              sendWireData(compressedText("2a2bafa8ac0200"))
+              expectMaskedCloseFrame(Protocol.CloseCodes.ProtocolError)
+              closeNetworkInput()
+              expectNetworkClose()
+            } finally cleanup()
+          }
+        }
+      }
+
+      "decode a fragmented compressed server message across a Ping and reply with a masked Pong" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            val text = "a fragmented compressed message from the server"
+            val next = "the next server message"
+            val ping = ByteString("ping")
+
+            def compressedPayload(): ByteString = {
+              val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true)
+              try {
+                deflater.setInput(ByteString(text).toArray)
+                val output = new Array[Byte](128)
+                val size = deflater.deflate(output, 0, output.length, Deflater.SYNC_FLUSH)
+                size should be > 5
+                size should be < output.length
+                ByteString.fromArray(output, 0, size - 4)
+              } finally deflater.end()
+            }
+
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(2)
+              sendWireData(withSelectedExtension("permessage-deflate"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+              val compressed = compressedPayload()
+              val (first, last) = compressed.splitAt(compressed.size / 2)
+              sendWSFrame(Protocol.Opcode.Text, first, fin = false, rsv1 = true)
+              val delivered = messagesIn.expectNext() match {
+                case message: TextMessage.Streamed => message.toStrict(3.seconds.dilated)
+                case other                         => fail(s"Expected streaming text, got $other")
+              }
+
+              sendWSFrame(Protocol.Opcode.Ping, ping, fin = true)
+              // Check the client replies before FIN, with no RSV bits and with a mask.
+              expectBytes(2) shouldBe ByteString(
+                (Protocol.FIN_MASK | Protocol.Opcode.Pong.code).toByte, (Protocol.MASK_MASK | ping.size).toByte)
+              val key = expectBytes(4)
+              val maskedPing = ByteString.fromArray(
+                ping.iterator.zipWithIndex.map { case (byte, index) => (byte ^ key(index % 4)).toByte }.toArray)
+              expectBytes(maskedPing)
+              delivered.isCompleted shouldBe false
+
+              sendWSFrame(Protocol.Opcode.Continuation, last, fin = true)
+              delivered.awaitResult(3.seconds.dilated) shouldBe TextMessage(text)
+              sendWSFrame(Protocol.Opcode.Text, ByteString(next), fin = true)
+              messagesIn.expectNext(TextMessage(next))
+            } finally cleanup()
+          }
+        }
+      }
+
+      "preserve the inflater context across a plain server message after a bare offer" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(3)
+              val text = "a short legal message with duplicate bytes " * 8
+              val plainText = "an ordinary uncompressed message"
+              sendWireData(withSelectedExtension("permessage-deflate"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+              // Generated with a single Python zlib compressobj(wbits=-15) and successive Z_SYNC_FLUSHes.
+              // The second compressed message refers to the first compressed message's dictionary.
+              sendWireData(compressedText(
+                "4a5428cec82f2a51c8494d4fcc51c84d2d2e4e4c4f5528cf2cc95048292dc8c94c4e2c495548aa2c492d56481c554abc520000"))
+              messagesIn.expectNext(TextMessage(text))
+              sendWSFrame(Protocol.Opcode.Text, ByteString(plainText), fin = true, rsv1 = false)
+              messagesIn.expectNext(TextMessage(plainText))
+              sendWireData(compressedText("1a554a1ba50000"))
+              messagesIn.expectNext(TextMessage(text))
+            } finally cleanup()
+          }
+        }
+      }
+
+      "reset only the client compressor when client_no_context_takeover is negotiated" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            val text = "a small ordinary message that can reuse its dictionary " * 8
+
+            def deflateText(deflater: Deflater): ByteString = {
+              deflater.setInput(ByteString(text).toArray)
+              val output = new Array[Byte](1024)
+              val size = deflater.deflate(output, 0, output.length, Deflater.SYNC_FLUSH)
+              size should be > 4
+              size should be < output.length
+              ByteString.fromArray(output, 0, size - 4)
+            }
+
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(2)
+              sendWireData(withSelectedExtension("permessage-deflate; client_no_context_takeover"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+              val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true)
+              val (first, second) =
+                try (deflateText(deflater), deflateText(deflater))
+                finally deflater.end()
+              // The server's second message uses history; don't pin any particular zlib byte sequence.
+              second.size should be < first.size
+              for (payload <- Seq(first, second)) {
+                sendWSFrame(Protocol.Opcode.Text, payload, fin = true, rsv1 = true)
+                messagesIn.expectNext(TextMessage(text))
+              }
+
+              // The same text from the client must decompress without any previous-message history.
+              for (_ <- 1 to 2) {
+                messagesOut.sendNext(TextMessage(text))
+                val inflater = new Inflater(true)
+                try expectCompressedClientText(text, inflater)
+                finally inflater.end()
+              }
+            } finally cleanup()
+          }
+        }
+      }
+
+      "continue uncompressed when the peer declines its offer" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            try {
+              expectOffer("permessage-deflate")
+              sendWireData(UpgradeResponseBytes)
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+              messagesOut.sendNext(TextMessage("plain client message"))
+              expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("plain client message"), fin = true)
+
+              messagesIn.request(1)
+              sendWSFrame(Protocol.Opcode.Text, ByteString("plain client message"), fin = true)
+              messagesIn.expectNext(TextMessage("plain client message"))
+            } finally cleanup()
+          }
+        }
+      }
+
+      "reject an unoffered client compression window and stop the deferred codec stages" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(1)
+              sendWireData(withSelectedExtension("permessage-deflate; client_max_window_bits=10"))
+
+              expectInvalidUpgradeResponseCause(
+                "WebSocket server at ws://example.org/ws returned response with unsupported permessage-deflate parameters.")
+              expectNetworkAbort()
+              netIn.expectCancellation()
+            } finally cleanup()
+          }
+        }
+      }
+
+      "reject invalid permessage-deflate parameter syntax received in an upgrade response" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(1)
+              sendWireData(withSelectedExtension("permessage-deflate; server_no_context_takeover=true"))
+
+              expectInvalidUpgradeResponseCause(
+                "WebSocket server at ws://example.org/ws returned response with invalid WebSocket extension syntax.")
+              expectNetworkAbort()
+              netIn.expectCancellation()
+            } finally cleanup()
+          }
+        }
+      }
+
+      "reject a parsed extension flagged for invalid parameter syntax before selecting a codec" in {
+        val extensions = Seq(PerMessageDeflate.ClientOffer)
+        val settings = WebSocketCompressionSettingsImpl.Disabled.withClientEnabled(true)
+        val valid = `Sec-WebSocket-Extensions`(extensions)
+        PerMessageDeflate.negotiateClient(Seq(valid), settings).map(_.isDefined) shouldBe Right(true)
+
+        // The normalized values alone are acceptable. Validation must also honor the parser's finding.
+        val flagged = `Sec-WebSocket-Extensions`.fromParser(extensions, invalidPerMessageDeflateParameterSyntax = true)
+        PerMessageDeflate.negotiateClient(Seq(flagged), settings) shouldBe
+        Left("response with invalid WebSocket extension syntax.")
+      }
+
+      "release deferred codecs when the peer closes before responding" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(1)
+              closeNetworkInput()
+              messagesIn.expectComplete()
+              response.failed.awaitResult(1.second.dilated).getMessage shouldBe
+              "Connection closed before WebSocket upgrade completed."
+            } finally {
+              messagesOut.sendComplete()
+              messagesIn.cancel()
+              netOut.cancel()
+            }
+          }
+        }
+      }
+
+      "leave an existing caller offer alone without installing the managed codec" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            override def clientLayer: Http.WebSocketClientLayer =
+              Http(system).webSocketClientLayer(
+                WebSocketRequest(targetUri,
+                  extraHeaders = List(
+                    RawHeader("Sec-WebSocket-Extensions", "permessage-deflate; client_no_context_takeover"))),
+                settings = settings)
+
+            try {
+              expectOffer("permessage-deflate; client_no_context_takeover")
+              sendWireData(withSelectedExtension("permessage-deflate"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+              messagesOut.sendNext(TextMessage("plain client message"))
+              expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("plain client message"), fin = true)
+            } finally cleanup()
+          }
+        }
       }
     }
 
@@ -669,13 +1249,31 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       closeNetworkInput()
       expectNetworkClose()
     }
-    "receive first frame in same chunk as HTTP upgrade response" in new TestSetup with ClientProbes {
-      expectWireData(UpgradeRequestBytes)
+    val firstBinaryPayload = ByteString(1, 0, 2, 3)
+    Seq[(String, Protocol.Opcode, ByteString, Message)](
+      ("text", Protocol.Opcode.Text, ByteString("fast"), TextMessage("fast")),
+      ("binary", Protocol.Opcode.Binary, firstBinaryPayload, BinaryMessage(firstBinaryPayload))).foreach {
+      case (kind, opcode, payload, expected) =>
+        s"receive first frame in same chunk as HTTP upgrade response ($kind)" in {
+          Utils.assertAllStagesStopped {
+            new TestSetup with ClientProbes {
+              try {
+                expectWireData(UpgradeRequestBytes)
 
-      val firstFrame = WSTestUtils.frame(Protocol.Opcode.Text, ByteString("fast"), fin = true, mask = false)
-      sendWireData(UpgradeResponseBytes ++ firstFrame)
+                val firstFrame = WSTestUtils.frame(opcode, payload, fin = true, mask = false)
+                sendWireData(UpgradeResponseBytes ++ firstFrame)
 
-      messagesIn.requestNext(TextMessage("fast"))
+                messagesIn.requestNext(expected)
+                response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+              } finally {
+                messagesOut.sendComplete()
+                messagesIn.cancel()
+                netOut.cancel()
+                closeNetworkInput()
+              }
+            }
+          }
+        }
     }
 
     "manual scenario client sends first" in new EstablishedConnectionSetup with ClientProbes {
@@ -706,6 +1304,76 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       expectNetworkClose()
     }
     "support subprotocols" should {
+      "negotiating from additional request header offers" should {
+        val targetUri = Uri("ws://example.org/ws")
+        val headerName = "Sec-WebSocket-Protocol"
+        val mixedHeaderName = "sEc-WeBsOcKeT-pRoToCoL"
+        val expectedOffers = List("metrics, stats", "chat.v1,  Chat.v2")
+
+        val scalaRequest = WebSocketRequest(targetUri,
+          extraHeaders = List(
+            `Sec-WebSocket-Protocol`(Seq("metrics", "stats")),
+            RawHeader(mixedHeaderName, expectedOffers.last)))
+
+        val javaRequest = pekko.http.javadsl.model.ws.WebSocketRequest.create(targetUri.toString)
+          .addHeader(pekko.http.javadsl.model.headers.RawHeader.create(headerName, expectedOffers.head))
+          .addHeader(pekko.http.javadsl.model.headers.RawHeader.create(mixedHeaderName, expectedOffers.last))
+
+        for (selection <- List(Some("Chat.v2"), None)) {
+          val choice = selection.fold("no selection")(_ => "an offered selection")
+
+          s"allow $choice through the Scala client" in {
+            withSubprotocolResponse(Http(system).webSocketClientLayer(scalaRequest, settingsForSubprotocols),
+              expectedOffers, selection) { result =>
+              val upgrade = result.awaitResult(1.second.dilated)
+              upgrade shouldBe a[ValidUpgrade]
+              upgrade.asInstanceOf[ValidUpgrade].chosenSubprotocol shouldEqual selection
+            }
+          }
+
+          s"allow $choice through the Java client" in {
+            val client = pekko.http.javadsl.Http.get(system).webSocketClientLayer(javaRequest, settingsForSubprotocols)
+            withSubprotocolResponse(client.asScala, expectedOffers, selection) { result =>
+              val upgrade = scala.jdk.javaapi.FutureConverters.asScala(result).awaitResult(1.second.dilated)
+              upgrade.isValid shouldBe true
+              upgrade.chosenSubprotocol shouldEqual java.util.Optional.ofNullable(selection.orNull)
+            }
+          }
+        }
+
+        "keep explicitly requested choices and additional wire offers in the Scala client" in {
+          val request = scalaRequest.copy(subprotocol = Some("required"))
+          withSubprotocolResponse(Http(system).webSocketClientLayer(request, settingsForSubprotocols),
+            "required" :: expectedOffers, Some("required")) { result =>
+            val upgrade = result.awaitResult(1.second.dilated)
+            upgrade shouldBe a[ValidUpgrade]
+            upgrade.asInstanceOf[ValidUpgrade].chosenSubprotocol shouldEqual Some("required")
+          }
+        }
+
+        "keep an explicit requirement when the server selects only an additional offer" in {
+          val request = scalaRequest.copy(subprotocol = Some("required"))
+          withSubprotocolResponse(Http(system).webSocketClientLayer(request, settingsForSubprotocols),
+            "required" :: expectedOffers, Some("Chat.v2")) { result =>
+            val upgrade = result.awaitResult(1.second.dilated)
+            upgrade shouldBe a[InvalidUpgradeResponse]
+            val rejection = upgrade.asInstanceOf[InvalidUpgradeResponse]
+            rejection.response.status.intValue shouldBe 101
+            rejection.cause should include("client supported: required, server supported: Some(Chat.v2)")
+          }
+        }
+
+        "keep an explicit Java requirement when the server makes no selection" in {
+          val client = pekko.http.javadsl.Http.get(system)
+            .webSocketClientLayer(javaRequest.requestSubprotocol("required"), settingsForSubprotocols)
+          withSubprotocolResponse(client.asScala, "required" :: expectedOffers, None) { result =>
+            val upgrade = scala.jdk.javaapi.FutureConverters.asScala(result).awaitResult(1.second.dilated)
+            upgrade.isValid shouldBe false
+            upgrade.invalidationReason should include("client supported: required, server supported: None")
+          }
+        }
+      }
+
       "accept if server supports subprotocol" in new TestSetup with ClientEchoes {
         override protected def requestedSubProtocol: Option[String] = Some("v2")
 
@@ -823,6 +1491,44 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
             "WebSocket server at ws://example.org/ws returned response that indicated that the given subprotocol was not supported. (client supported: v2, server supported: Some(v3))")
         }
       }
+    }
+  }
+
+  private def settingsForSubprotocols =
+    ClientConnectionSettings(system).withWebsocketRandomFactory(() => new Random(0))
+
+  private def withSubprotocolResponse[M, Mat](
+      layer: BidiFlow[M, SslTlsOutbound, SslTlsInbound, M, Mat],
+      expectedOffers: List[String],
+      selection: Option[String])(check: Mat => Unit): Unit = Utils.assertAllStagesStopped {
+    val netIn = TestPublisher.probe[ByteString]()
+    val netOut = ByteStringSinkProbe()
+    val transport = Flow.fromSinkAndSource(
+      Flow[SslTlsOutbound].collect { case SendBytes(bytes) => bytes }.to(netOut.sink),
+      Source.fromPublisher(netIn).map[SslTlsInbound](SessionBytes(null, _)))
+    val (stopSending, response) = Source.maybe[M].viaMat(layer.join(transport))(Keep.both).to(Sink.ignore).run()
+
+    try {
+      val endOfHeaders = "\r\n\r\n"
+      val request = new StringBuilder
+      while (request.length < 4096 && !request.endsWith(endOfHeaders))
+        request.append(netOut.expectByte().toChar)
+      request.result() should endWith(endOfHeaders)
+
+      val field = "Sec-WebSocket-Protocol:"
+      request.result().split("\r\n").toList
+        .filter(_.regionMatches(true, 0, field, 0, field.length))
+        .map(_.drop(field.length).trim) shouldEqual expectedOffers
+
+      val responseBytes = selection.fold(UpgradeResponseBytes) { protocol =>
+        UpgradeResponseBytes.dropRight(2) ++ ByteString(s"Sec-WebSocket-Protocol: $protocol\r\n\r\n")
+      }
+      netIn.sendNext(responseBytes)
+      check(response)
+    } finally {
+      stopSending.trySuccess(None)
+      netIn.sendComplete()
+      netOut.cancel()
     }
   }
 

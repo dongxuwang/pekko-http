@@ -22,9 +22,102 @@
 
 Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged so far.
 
+### API Compatibility
+
+* `RangeUnit.create` in Java now returns `RangeUnits.BYTES` for ASCII case variants of `bytes`.
+  The built-in unit's Java `name()` and Scala `name` now return `bytes` rather than `Bytes`.
+  HTTP header rendering is unchanged ([PR1765](https://github.com/apache/pekko-http/pull/1765)).
+
 ### Behavior Changes
+
+* The `Link` header parser now accepts unquoted `anchor` values that are valid HTTP tokens and URI references,
+  such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
+  Quoted anchors are still accepted and the renderer still emits quoted anchors.
+
+* The `Accept`, `Accept-Charset`, `Accept-Encoding`, and `Accept-Language` headers now recognize an uppercase
+  `Q` parameter as a quality weight, just like lowercase `q`, as specified by [RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2).
+
+* Pekko HTTP now renders modeled `Accept-Encoding` headers in initial HTTP/1.1 and HTTP/2 responses when
+  supplied by an application, including when a handler copies the header from the request. The renderer
+  does not add this header on its own.
+
+* Server `Accept` negotiation now compares media parameter names case-insensitively, per
+  [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6). Parameter values are compared as
+  before, and the public `MediaRange.matches` method and inbound content-type matching are unchanged.
+
+* For HTTP/1.1 `OPTIONS *`, the server now builds the effective URI from the request's Host field with an empty
+  path and query, as specified by [RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3).
+  The effective URI host is no longer `*`. Applications that need to distinguish the literal asterisk target
+  can enable `pekko.http.server.raw-request-uri-header` and inspect the unchanged `Raw-Request-URI` value.
+
+* Valid `Content-Language` fields are now modeled as Scala `Content-Language` and Java `ContentLanguage` headers when
+  modeled header parsing is enabled. Code that previously matched a `RawHeader` can instead match the new type or read
+  the header by name. With modeled header parsing disabled, received fields still use `RawHeader`.
+  A received field with an ill-formed language tag still falls back to `RawHeader`, but can now log an
+  illegal-header warning when `pekko.http.parsing.illegal-header-warnings` is enabled (the default).
 
 * A bare `Partitioned` attribute in a parsed `Set-Cookie` header is now stored in the typed
   `HttpCookie.partitioned` field instead of the generic `extension` field. If your code detects
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`
   (`partitioned()` in Java) instead ([PR1562](https://github.com/apache/pekko-http/pull/1562)).
+
+* Multipart unmarshallers now recognize the `boundary` parameter name in any ASCII letter case.
+  The boundary value remains case-sensitive.
+
+* Empty `Accept-Charset` and `Accept-Language` fields now parse as typed headers with empty range lists,
+  rather than as raw headers. Scala and Java constructors also accept empty lists. Response selection is
+  unchanged: an empty field continues to use the same negotiation defaults as an absent field.
+
+* Built-in marshalling of open-charset media types now respects explicit `Accept-Charset` exclusions.
+  A higher-quality wildcard can select an unmentioned standard charset, while a named charset wins a tie.
+  If an open-charset representation has no acceptable charset, marshalling tries the other acceptable
+  representations and can return `406 Not Acceptable` if none is available. See
+  @ref[Marshalling](../common/marshalling.md) for application-controlled charset selection.
+
+* Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
+  Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
+
+* On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
+  header exactly once, even if response processing changes the header list. Application changes
+  to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
+  by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
+
+* An HTTP/1.x request with explicit `Connection: close` now closes the connection after the final response,
+  even if the application sets `Connection: keep-alive` on that response. If an HTTP/1.0 request lists both
+  `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
+  still be overridden as before ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
+
+* When an ordinary HTTP/1.1 response closes the connection and renders a typed or raw `Upgrade` advertisement,
+  the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
+  does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
+
+* For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
+  with a different date now leaves the full response intact. Previously a later date could select a partial
+  response. Prefer a strong entity tag for range revalidation.
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).
+
+* The default HTTP/1 response reason-phrase limit (`pekko.http.parsing.max-response-reason-length`) increased
+  from 64 to 512 bytes. Explicit overrides still take precedence
+  ([PR1647](https://github.com/apache/pekko-http/pull/1647)).
+
+* `HttpHeader.parse` now accepts standard `asctime` dates with a space-padded single-digit day.
+  For example, a valid `Expires` date no longer falls back to an already-expired value.
+  Cookie expiry parsing and canonical date rendering are unchanged.
+
+* An incoming HTTP `Date` with a positive UTC leap second is modeled as the preceding representable
+  second on the same day (for example, `23:59:60` becomes `23:59:59`). The public `DateTime` type and
+  the interpretation of other date-valued fields, including cookie expiry, are unchanged.
+
+* A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
+  This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)
+  and [RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2). The typed model still
+  requires a directive, so a raw field does not hide a later modeled field in typed lookup.
+
+* A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
+  The typed `Content-Encoding` header still requires at least one coding.
+
+* The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
+  for an unsupported request content coding. When the route reports supported concrete codings, the
+  `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.
+  A `415` for an unsupported content type does not add this field. Update clients or tests that expect
+  `400` for an unsupported request content coding. Custom rejection handlers still control their own responses.

@@ -27,7 +27,15 @@ import pekko.http.impl.engine.http2.RequestParsing.ParseRequestResult
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ Accept, Cookie, Host }
+import pekko.http.scaladsl.model.headers.{
+  Accept,
+  `Cache-Control`,
+  CacheDirectives,
+  Cookie,
+  Host,
+  `Raw-Request-URI`,
+  RawHeader
+}
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.Attributes
 import pekko.stream.scaladsl.{ Sink, Source }
@@ -45,12 +53,15 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         data: Source[ByteString, Any],
         attributes: Attributes,
         uriParsingMode: Uri.ParsingMode,
-        settings: ServerSettings): RequestParsing.ParseRequestResult = {
+        settings: ServerSettings,
+        onIllegalHeader: Option[ErrorInfo => Unit] = None): RequestParsing.ParseRequestResult = {
       val (serverSettings, parserSettings) = {
         val ps = settings.parserSettings.withUriParsingMode(uriParsingMode)
         (settings.withParserSettings(ps), ps)
       }
-      val headerParser = HttpHeaderParser(parserSettings, log)
+      val headerParser = onIllegalHeader.fold(HttpHeaderParser(parserSettings, log)) { handler =>
+        HttpHeaderParser.prime(HttpHeaderParser.unprimed(parserSettings, log, handler))
+      }
 
       val encoder = new HPackEncodingSupport {}
       val frame =
@@ -79,8 +90,9 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         data: Source[ByteString, Any] = Source.empty,
         attributes: Attributes = Attributes(),
         uriParsingMode: Uri.ParsingMode = Uri.ParsingMode.Relaxed,
-        settings: ServerSettings = ServerSettings(system)): HttpRequest =
-      parse(keyValuePairs, data, attributes, uriParsingMode, settings) match {
+        settings: ServerSettings = ServerSettings(system),
+        onIllegalHeader: Option[ErrorInfo => Unit] = None): HttpRequest =
+      parse(keyValuePairs, data, attributes, uriParsingMode, settings, onIllegalHeader) match {
         case RequestParsing.OkRequest(req)      => req
         case RequestParsing.BadRequest(info, _) => fail(s"Failed parsing request: $info")
       }
@@ -110,10 +122,58 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           futureValueEx.getCause.asInstanceOf[Http2ProtocolException]
       }
 
+    "count each field name once against the local decompressed header budget" in {
+      val fields = Vector("x-request-correlation" -> "abc-123", "x-request-label" -> "primary")
+      val headerPairs =
+        Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/") ++ fields
+      // This is the local name-plus-value limit, not the advertised HTTP/2 field section size.
+      val fieldBytes = headerPairs.map { case (name, value) => name.length + value.length }.sum
+      val settings = ServerSettings(system).mapHttp2Settings(_.withMaxHeaderListSize(fieldBytes))
+
+      val request = parseExpectOk(headerPairs, settings = settings)
+      request.uri shouldBe Uri("https://example.com/")
+      val decodedFields = request.headers.filter(_.lowercaseName.startsWith("x-request-"))
+      decodedFields.map(header => header.lowercaseName -> header.value) shouldBe fields
+    }
+
     "accept a header value with whitespace inside it, or an empty value" in {
       val request = parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":path" -> "/", "x-a" -> "a b",
         "x-b" -> ""))
       (request.headers.map(h => h.lowercaseName -> h.value) should contain).allOf("x-a" -> "a b", "x-b" -> "")
+    }
+
+    "preserve repeated Accept-Language field value order" in {
+      import scala.jdk.CollectionConverters._
+
+      val request = parseExpectOk(Vector(
+        ":method" -> "GET",
+        ":scheme" -> "https",
+        ":path" -> "/",
+        "accept-language" -> "da",
+        "x-example-marker" -> "kept",
+        "accept-language" -> "en"))
+      val expected = Seq("da", "en")
+      request.headers[headers.`Accept-Language`].map(_.value) shouldBe expected
+      request.header("x-example-marker").map(_.value) shouldBe Some("kept")
+
+      val javaRequest: pekko.http.javadsl.model.HttpRequest = request
+      val javaHeaders = javaRequest.getHeaders().iterator().asScala
+      javaHeaders.filter(_.is("accept-language")).map(_.value()).toVector shouldBe expected
+    }
+
+    "retain zero-directive Cache-Control before the modeled field without warning" in {
+      for (value <- Seq("", ",", ", ,")) {
+        val warnings = Vector.newBuilder[ErrorInfo]
+        val request = parseExpectOk(
+          Vector(
+            ":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/",
+            "cache-control" -> value, "cache-control" -> "max-age=60"),
+          onIllegalHeader = Some(warning => { warnings += warning; () }))
+        val populated = `Cache-Control`(CacheDirectives.`max-age`(60))
+        request.headers.filter(_.is("cache-control")) shouldBe Seq(RawHeader("cache-control", value), populated)
+        request.header[`Cache-Control`] shouldBe Some(populated)
+        warnings.result() shouldBe empty
+      }
     }
 
     "decode non-ASCII octets in a header value as the HTTP/1.1 parser does" should {
@@ -299,12 +359,14 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
 
       }
 
-      "accept TE with 'trailers' as value" in {
-        parseExpectOk(Vector(
+      "accept and model TE with 'trailers' as value" in {
+        val request = parseExpectOk(Vector(
           ":method" -> "GET",
           ":scheme" -> "https",
+          ":authority" -> "example.com",
           ":path" -> "/",
           "te" -> "trailers"))
+        request.header[headers.TE] shouldBe Some(headers.TE(TransferEncodings.trailers))
       }
 
       // 8.1.2.3.  Request Pseudo-Header Fields
@@ -322,6 +384,18 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
               ":path" -> "/"))
           request.method.value should ===(method)
         }
+      }
+
+      "parse the standard QUERY method without custom registration" in {
+        val request = parseExpectOk(
+          keyValuePairs = Vector(
+            ":method" -> "QUERY",
+            ":scheme" -> "https",
+            ":authority" -> "example.com",
+            ":path" -> "/search",
+            "content-type" -> "application/x-www-form-urlencoded"),
+          data = Source.single(ByteString("q=cats")))
+        request.method shouldBe HttpMethods.QUERY
       }
 
       // The ":scheme" pseudo-header field includes the scheme portion of
@@ -571,16 +645,104 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
 
       }
 
-      // ... A request in asterisk form includes the
-      // value '*' for the ":path" pseudo-header field.
+      def asteriskOptionsSettings: ServerSettings =
+        ServerSettings("pekko.http.server.http2.accept-asterisk-options = on")
 
-      "handle a ':path' with an asterisk" in pendingUntilFixed {
-        val request: HttpRequest = parseExpectOk(
-          keyValuePairs = Vector(
+      "keep server-wide OPTIONS out of application routing by default" in {
+        val info = parseExpectError(Vector(
+          ":method" -> "OPTIONS",
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> "*"))
+        info.summary should include("Server-wide OPTIONS is disabled")
+      }
+
+      "handle server-wide OPTIONS with an application-visible asterisk target" in {
+        val pseudoHeaders = Vector(
+          ":method" -> "OPTIONS",
+          ":scheme" -> "https",
+          ":authority" -> "example.com")
+        val asterisk = parseExpectOk(pseudoHeaders :+ (":path" -> "*"), settings = asteriskOptionsSettings)
+        asterisk.method shouldBe HttpMethods.OPTIONS
+        asterisk.uri shouldBe Uri("https://example.com")
+        asterisk.attribute(AttributeKeys.asteriskRequestTarget) shouldBe Some("*")
+        asterisk.header[`Raw-Request-URI`] shouldBe None
+
+        val root = parseExpectOk(pseudoHeaders :+ (":path" -> "/"), settings = asteriskOptionsSettings)
+        root.uri shouldBe Uri("https://example.com/")
+        root.attribute(AttributeKeys.asteriskRequestTarget) shouldBe None
+      }
+
+      "preserve a query on an ordinary OPTIONS root target when server-wide OPTIONS is enabled" in {
+        val pseudoHeaders = Vector(
+          ":method" -> "OPTIONS",
+          ":scheme" -> "https",
+          ":authority" -> "example.com")
+
+        // RFC 9113 §8.3.1 (see erratum 9175): a present query is not the server-wide target.
+        forAll(Seq("", "mode=full")) { query =>
+          val request = parseExpectOk(pseudoHeaders :+ (":path" -> s"/?$query"), settings = asteriskOptionsSettings)
+          request.method shouldBe HttpMethods.OPTIONS
+          request.uri shouldBe Uri(s"https://example.com/?$query")
+          request.uri.rawQueryString shouldBe Some(query)
+          request.attribute(AttributeKeys.asteriskRequestTarget) shouldBe None
+        }
+      }
+
+      "handle server-wide OPTIONS with an asterisk and no explicit authority" in {
+        val request = parseExpectOk(Vector(
             ":method" -> "OPTIONS",
             ":scheme" -> "http",
-            ":path" -> "*"))
-        request.uri.toString should ===("*") // FIXME: Compare in a better way
+            ":path" -> "*"), settings = asteriskOptionsSettings)
+        request.uri.scheme shouldBe "http"
+        request.uri.authority shouldBe Uri.Authority.Empty
+        request.attribute(AttributeKeys.asteriskRequestTarget) shouldBe Some("*")
+      }
+
+      "reject an asterisk ':path' for methods other than OPTIONS even when server-wide OPTIONS is enabled" in {
+        forAll(Seq("GET", "HEAD", "POST", "DELETE")) { method =>
+          val info = parseExpectError(Vector(
+              ":method" -> method,
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "*"), settings = asteriskOptionsSettings)
+          info.summary should include("An asterisk request target is only supported for OPTIONS")
+          info.errorHeaderName shouldBe ":path"
+        }
+      }
+
+      "reject an asterisk ':path' for HEAD when HEAD requests are handled transparently" in {
+        // The handler would see a GET here, which must not let the asterisk target through either.
+        val settings = asteriskOptionsSettings.withTransparentHeadRequests(true)
+        val info = parseExpectError(Vector(
+            ":method" -> "HEAD",
+            ":scheme" -> "https",
+            ":authority" -> "example.com",
+            ":path" -> "*"), settings = settings)
+        info.summary should include("An asterisk request target is only supported for OPTIONS")
+      }
+
+      "reject a ':path' that only starts with an asterisk when server-wide OPTIONS is enabled" in {
+        forAll(Seq("*?q", "*?", "*/x", "**", "*/")) { path =>
+          val info = parseExpectError(Vector(
+              ":method" -> "OPTIONS",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> path), settings = asteriskOptionsSettings)
+          info.summary should startWith("Illegal http2-path-pseudo-header")
+        }
+      }
+
+      "treat an origin-form ':path' containing an asterisk segment as an ordinary path" in {
+        forAll(Seq("/*", "/a/../*")) { path =>
+          val request = parseExpectOk(Vector(
+              ":method" -> "OPTIONS",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> path), settings = asteriskOptionsSettings)
+          request.uri shouldBe Uri("https://example.com/*")
+          request.attribute(AttributeKeys.asteriskRequestTarget) shouldBe None
+        }
       }
 
       // [The ":path"] pseudo-header field MUST NOT be empty for "http" or "https"
@@ -597,10 +759,8 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         }
       }
 
-      // The exception to this rule is an
-      // OPTIONS request for an "http" or "https" URI that does not include
-      // a path component; these MUST include a ":path" pseudo-header field
-      // with a value of '*' (see [RFC7230], Section 5.3.4).
+      // An asterisk-form OPTIONS has a :path of '*' (RFC 9113 section 8.3.1).
+      // See RFC 9112 section 3.2.4 for the asterisk-form request target.
 
       // [already tested above]
 

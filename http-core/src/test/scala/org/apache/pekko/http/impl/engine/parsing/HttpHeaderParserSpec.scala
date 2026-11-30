@@ -147,10 +147,67 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         123)
     }
 
+    "retain zero-directive Cache-Control without warning alongside ordinary fields" in {
+      for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
+        val warnings = Vector.newBuilder[ErrorInfo]
+        val parser = HttpHeaderParser.prime(HttpHeaderParser.unprimed(createParserSettings(system), system.log,
+          warning => { warnings += warning; () }))
+        val emptyLine = s"Cache-Control:${received}$newLine"
+        val valueLine = s"Cache-Control: max-age=60$newLine"
+        val input = ByteString(emptyLine + valueLine + newLine)
+
+        val next = parser.parseHeaderLine(input)()
+        next shouldBe emptyLine.length
+        val emptyHeader = parser.resultHeader
+        emptyHeader shouldBe RawHeader("cache-control", rawValue)
+
+        val terminator = parser.parseHeaderLine(input, next)()
+        terminator shouldBe emptyLine.length + valueLine.length
+        val populatedHeader = parser.resultHeader
+        populatedHeader shouldBe `Cache-Control`(CacheDirectives.`max-age`(60))
+        parser.parseHeaderLine(input, terminator)()
+        parser.resultHeader shouldBe EmptyHeader
+        warnings.result() shouldBe empty
+
+        val request = pekko.http.scaladsl.model.HttpRequest(headers = List(emptyHeader, populatedHeader))
+        request.header[`Cache-Control`] shouldBe Some(populatedHeader)
+      }
+    }
+
+    "retain zero-coding Content-Encoding without warning alongside an ordinary coding" in {
+      for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
+        val warnings = Vector.newBuilder[ErrorInfo]
+        val parser = HttpHeaderParser.prime(HttpHeaderParser.unprimed(createParserSettings(system), system.log,
+          warning => { warnings += warning; () }))
+        val emptyLine = s"Content-Encoding:${received}$newLine"
+        val valueLine = s"Content-Encoding: gzip$newLine"
+        val input = ByteString(emptyLine + valueLine + newLine)
+
+        val next = parser.parseHeaderLine(input)()
+        next shouldBe emptyLine.length
+        parser.resultHeader shouldBe RawHeader("content-encoding", rawValue)
+
+        val terminator = parser.parseHeaderLine(input, next)()
+        terminator shouldBe emptyLine.length + valueLine.length
+        parser.resultHeader shouldBe `Content-Encoding`(HttpEncodings.gzip)
+        parser.parseHeaderLine(input, terminator)()
+        parser.resultHeader shouldBe EmptyHeader
+        warnings.result() shouldBe empty
+      }
+    }
+
     "parse and cache a Content-Type with empty parameter slots" in new TestSetup() {
       val mediaType = pekko.http.scaladsl.model.MediaTypes.`multipart/form-data`.withBoundary("x")
       parseAndCache(s"Content-Type: multipart/form-data;;boundary=x;${newLine}x")() shouldEqual
       `Content-Type`(mediaType.toContentType)
+    }
+
+    "parse the normalized Date from a UTC leap second" in new TestSetup() {
+      val line = s"Date: Sat, 31 Dec 2016 23:59:60 GMT$newLine"
+      val (next, header) = parseLine(line + "x")
+      next shouldBe line.length
+      header shouldBe a[Date]
+      header.value shouldBe "Sat, 31 Dec 2016 23:59:59 GMT"
     }
 
     "parse and cache a Set-Cookie header with a value in double quotes" in new TestSetup() {
@@ -195,6 +252,18 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
     "trim surrounding optional whitespace without collapsing spaces inside a raw field value" in new TestSetup() {
       val fieldLine = s"X-Label: \t spring  menu \t $newLine"
       parseLine(fieldLine + newLine) shouldEqual (fieldLine.length -> RawHeader("X-Label", "spring  menu"))
+    }
+
+    "trim surrounding optional whitespace from modeled WebSocket handshake fields" in new TestSetup() {
+      val headers = List[HttpHeader](
+        `Sec-WebSocket-Key`("dGhlIHNhbXBsZSBub25jZQ=="),
+        `Sec-WebSocket-Accept`("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+      headers.foreach { header =>
+        val canonical = s"${header.name}: ${header.value}$newLine"
+        val padded = s"${header.name}: \t ${header.value} \t $newLine"
+        parseLine(padded + newLine) shouldEqual (padded.length -> header)
+        parseLine(canonical + newLine) shouldEqual (canonical.length -> header)
+      }
     }
 
     "parse and cache a header with a tab char in the value" in new TestSetup() {
@@ -367,6 +436,21 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       noException should be thrownBy parseLine(s"Server: something; something${newLine}x")
       parseAndCache(s"Server: something; something${newLine}x")() shouldEqual RawHeader("server",
         "something; something")
+    }
+
+    "model a valid Content-Language field by default" in new TestSetup() {
+      val parsed = parseAndCache(s"Content-Language: mi, en${newLine}x")()
+      val expected = Seq(Language("mi"), Language("en"))
+      parsed shouldEqual `Content-Language`(expected)
+      parsed match {
+        case `Content-Language`(languages) => languages shouldEqual expected
+        case other                         => fail(s"Expected a modeled Content-Language header, got $other")
+      }
+    }
+
+    "retain a valid Content-Language field as raw with modeled parsing disabled" in new TestSetup(
+      parserSettings = createParserSettings(system).withModeledHeaderParsing(false)) {
+      parseAndCache(s"Content-Language: mi, en${newLine}x")() shouldEqual RawHeader("Content-Language", "mi, en")
     }
 
     "parse most headers to RawHeader when `modeled-header-parsing = off`" in new TestSetup(

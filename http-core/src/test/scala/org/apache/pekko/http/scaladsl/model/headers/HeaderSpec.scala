@@ -22,6 +22,37 @@ import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 
 class HeaderSpec extends AnyFreeSpec with Matchers {
+  "Java RangeUnit factory should" - {
+    import pekko.http.javadsl.model.headers.{
+      ByteRange => JavaByteRange,
+      ContentRange => JavaContentRange,
+      Range => JavaRange,
+      RangeUnit => JavaRangeUnit,
+      RangeUnits => JavaRangeUnits
+    }
+
+    "use the canonical byte unit for standard ASCII spellings" in {
+      Seq("bytes", "BYTES", "ByTeS").foreach { spelling =>
+        val unit = JavaRangeUnit.create(spelling)
+        (unit should be).theSameInstanceAs(JavaRangeUnits.BYTES)
+        unit.name() shouldEqual "bytes"
+        val range = JavaRange.create(unit, JavaByteRange.createSlice(0, 1))
+        (range.rangeUnit() should be).theSameInstanceAs(JavaRangeUnits.BYTES)
+        range.value() shouldEqual "bytes=0-1"
+        val contentRange = pekko.http.javadsl.model.ContentRange.create(0, 1, 2)
+        JavaContentRange.create(unit, contentRange).value() shouldEqual "bytes 0-1/2"
+      }
+    }
+
+    "retain non-matching names without Unicode case folding" in {
+      Seq("Example-Units", "byte\u017f").foreach { spelling =>
+        val unit = JavaRangeUnit.create(spelling)
+        unit.name() shouldEqual spelling
+        unit shouldEqual RangeUnits.Other(spelling)
+      }
+    }
+  }
+
   "Cookie factories should" - {
     import pekko.http.javadsl.model.headers.{ Cookie => JavaCookie }
 
@@ -80,6 +111,27 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "Accept-Encoding should preserve three-decimal quality weights" in {
+    import scala.jdk.CollectionConverters._
+
+    val value = "gzip;q=0.001, deflate;q=0.999, identity;q=1.000"
+    val weights = Vector(0.001f, 0.999f, 1.0f)
+    val rendered = "gzip;q=0.001, deflate;q=0.999, identity"
+
+    val scalaHeader =
+      headers.`Accept-Encoding`.parseFromValueString(value).fold(errors => fail(errors.mkString(", ")), identity)
+    scalaHeader.encodings.map(_.qValue) shouldEqual weights
+    scalaHeader.value shouldEqual rendered
+
+    val javaHeader = pekko.http.javadsl.model.HttpHeader.parse("Accept-Encoding", value)
+    val javaEncoding = javaHeader match {
+      case header: pekko.http.javadsl.model.headers.AcceptEncoding => header
+      case other                                                   => fail(s"Expected a modeled Accept-Encoding, got $other")
+    }
+    javaEncoding.getEncodings().asScala.iterator.map(_.qValue()).toVector shouldEqual weights
+    javaHeader.value() shouldEqual rendered
+  }
+
   "MediaType should" - {
     "provide parse method" - {
       "successful parse run" in {
@@ -106,6 +158,23 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
         ContentType.parse("text/plain; charset=UTF8") shouldEqual Right(
           MediaTypes.`text/plain`.withCharset(HttpCharsets.`UTF-8`))
       }
+      "preserve spaces in ordinary quoted media metadata" in {
+        val doubleSpace = """application/vnd.example.notes; label="spring  edition""""
+        val singleSpace = """application/vnd.example.notes; label="spring edition""""
+        val bareToken = "application/vnd.example.notes; label=spring-edition"
+        val quotedToken = """application/vnd.example.notes; label="spring-edition""""
+
+        for ((input, label, rendered) <- List(
+            (doubleSpace, "spring  edition", doubleSpace),
+            (singleSpace, "spring edition", singleSpace),
+            (bareToken, "spring-edition", bareToken),
+            (quotedToken, "spring-edition", bareToken))) {
+          val scalaContentType = ContentType.parse(input).fold(errors => fail(errors.mkString(", ")), identity)
+          scalaContentType.mediaType.params("label") shouldEqual label
+          scalaContentType.value shouldEqual rendered
+          pekko.http.javadsl.model.ContentTypes.parse(input).value shouldEqual rendered
+        }
+      }
       "ignore empty parameter slots" in {
         ContentType.parse("text/plain;;charset=UTF-8") shouldEqual Right(
           MediaTypes.`text/plain`.withCharset(HttpCharsets.`UTF-8`))
@@ -116,6 +185,15 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
           MediaTypes.`text/plain`.withCharset(HttpCharsets.`UTF-8`))
         ContentType.parse("""text/plain; ; example="a;b"; charset=UTF8;""") shouldEqual
         ContentType.parse("""text/plain; example="a;b"; charset=UTF8""")
+      }
+      "resolve bare and quoted registered charset aliases" in {
+        Seq("text/plain; charset=LaTiN1", "text/plain; charset=\"LaTiN1\"").foreach { value =>
+          withClue(s"$value: ") {
+            val contentType = ContentType.parse(value).fold(errors => fail(errors.mkString(", ")), identity)
+            contentType.charsetOption shouldEqual Some(HttpCharsets.`ISO-8859-1`)
+            contentType.value shouldEqual "text/plain; charset=ISO-8859-1"
+          }
+        }
       }
       "render without empty parameter slots" in {
         ContentType.parse("application/json;").map(_.toString) shouldEqual Right("application/json")
@@ -172,15 +250,28 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
 
   "Retry-After should" - {
     "provide parseFromValueString method" - {
-      "successful parse run" in {
-        headers.`Retry-After`.parseFromValueString("120") shouldEqual Right(headers.`Retry-After`(120))
-        headers.`Retry-After`.parseFromValueString("Wed, 21 Oct 2015 07:28:00 GMT") shouldEqual
-        Right(headers.`Retry-After`(DateTime(2015, 10, 21, 7, 28)))
+      "parse decimal delays and render them without padding" in {
+        for ((value, seconds) <- Seq("0" -> 0L, "011" -> 11L, "00000000000011" -> 11L, "120" -> 120L)) {
+          val parsed = headers.`Retry-After`.parseFromValueString(value)
+          parsed shouldEqual Right(headers.`Retry-After`(seconds))
+
+          val javaHeader: pekko.http.javadsl.model.headers.RetryAfter = parsed.toOption.get
+          javaHeader.getDelaySeconds.orElseThrow().longValue shouldEqual seconds
+          javaHeader.getDateTime.isEmpty shouldBe true
+          javaHeader.value shouldEqual seconds.toString
+        }
+      }
+      "parse and render an HTTP date" in {
+        val value = "Wed, 21 Oct 2015 07:28:00 GMT"
+        val parsed = headers.`Retry-After`.parseFromValueString(value)
+        parsed shouldEqual Right(headers.`Retry-After`(DateTime(2015, 10, 21, 7, 28)))
+
+        val javaHeader: pekko.http.javadsl.model.headers.RetryAfter = parsed.toOption.get
+        javaHeader.getDelaySeconds.isEmpty shouldBe true
+        javaHeader.getDateTime.orElseThrow() shouldEqual DateTime(2015, 10, 21, 7, 28)
+        javaHeader.value shouldEqual value
       }
       "failing parse run" in {
-        val Left(List(ErrorInfo(summary, detail))) = `Retry-After`.parseFromValueString("011")
-        summary shouldEqual
-        "Illegal HTTP header 'Retry-After': Invalid input '1', expected OWS or 'EOI' (line 1, column 2)"
         val Left(List(ErrorInfo(summary2, detail2))) = `Retry-After`.parseFromValueString("-10")
         summary2 should startWith("Illegal HTTP header 'Retry-After': Invalid input '-'")
         summary2 should endWith("(line 1, column 1)")
@@ -241,6 +332,27 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
         detail shouldEqual "at most one 'includeSubDomains' directive allowed"
       }
     }
+  }
+
+  "Link should render ordinary title data with RFC quoted-pairs" in {
+    val uri = Uri("/guide")
+    Link(uri, LinkParams.next, LinkParams.title("""Guide "Blue" \ Notes""")).value shouldEqual
+    """</guide>; rel=next; title="Guide \"Blue\" \\ Notes""""
+
+    Link(uri, LinkParams.next, LinkParams.title("Guide Notes")).value shouldEqual
+    """</guide>; rel=next; title="Guide Notes""""
+  }
+
+  "Link should quote media queries that are not HTTP tokens" in {
+    val uri = Uri("/guide.css")
+    val stylesheet = LinkParams.rel("stylesheet")
+
+    Link(uri, stylesheet, LinkParams.media("screen")).value shouldEqual
+    "</guide.css>; rel=stylesheet; media=screen"
+    Link(uri, stylesheet, LinkParams.media("(color)")).value shouldEqual
+    """</guide.css>; rel=stylesheet; media="(color)""""
+    Link(uri, stylesheet, LinkParams.media("screen, print")).value shouldEqual
+    """</guide.css>; rel=stylesheet; media="screen, print""""
   }
 
   "All request headers should" - {
@@ -339,6 +451,23 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
       responseHeaders.foreach { header =>
         header shouldBe Symbol("renderInResponses")
       }
+    }
+  }
+  "HttpCookie factories should" - {
+    "retain an ordinary name and value" in {
+      val cookie = HttpCookie("theme", "dark")
+      cookie.name shouldEqual "theme"
+      cookie.value shouldEqual "dark"
+    }
+
+    "reject a non-token cookie name" in {
+      val error = the[IllegalArgumentException] thrownBy HttpCookie(" ", "dark")
+      error.getMessage should include("not allowed in cookie name")
+    }
+
+    "reject a semicolon in a cookie value" in {
+      val error = the[IllegalArgumentException] thrownBy HttpCookie("theme", ";")
+      error.getMessage should include("not allowed in cookie content")
     }
   }
   "RawHeader should" - {

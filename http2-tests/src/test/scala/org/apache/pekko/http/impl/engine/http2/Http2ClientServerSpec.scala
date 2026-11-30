@@ -14,9 +14,11 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
 import java.util.zip.InflaterInputStream
+import javax.net.ssl.SSLEngine
 
-import scala.concurrent.{ Future, Promise }
+import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
 import scala.util.Using
 
@@ -25,12 +27,14 @@ import pekko.Done
 import pekko.http.impl.engine.HttpIdleTimeoutException
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
-import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.{ ConnectionContext, Http }
 import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{
   headers,
   AttributeKey,
+  ContentType,
   ContentTypes,
+  HttpCharsets,
   HttpEntity,
   HttpHeader,
   HttpMethod,
@@ -39,6 +43,7 @@ import pekko.http.scaladsl.model.{
   HttpProtocols,
   HttpRequest,
   HttpResponse,
+  MediaTypes,
   RequestResponseAssociation,
   StatusCode,
   StatusCodes,
@@ -49,8 +54,8 @@ import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
-import pekko.stream.StreamTcpException
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
+import pekko.stream.{ StreamTcpException, TLSClosing }
+import pekko.stream.scaladsl.{ Flow, Sink, Source, TLS }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
 import pekko.testkit.EventFilter
@@ -72,6 +77,108 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
   val requestIdAttr = AttributeKey[RequestId]("requestId")
 
   "HTTP 2 implementation" should {
+    "serve both explicitly negotiated ALPN protocols on the same HTTPS binding" in {
+      import system.dispatcher
+
+      val http = Http()
+      val binding = http.newServerAt("localhost", 0)
+        .enableHttps(ExampleHttpContexts.exampleServerContext)
+        .withSettings(ServerSettings(system).withEnableHttp2(true))
+        .bindSync(request => HttpResponse(entity = request.protocol.value))
+        .futureValue
+
+      val settings = ClientConnectionSettings(system)
+        .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+      try {
+        for ((protocol, alpn) <- Seq(HttpProtocols.`HTTP/2.0` -> "h2", HttpProtocols.`HTTP/1.1` -> "http/1.1")) {
+          val clientEngine = Promise[SSLEngine]()
+          val context = ConnectionContext.httpsClient { (host, port) =>
+            val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
+            if (protocol == HttpProtocols.`HTTP/1.1`) {
+              val parameters = engine.getSSLParameters
+              parameters.setApplicationProtocols(Array(alpn))
+              engine.setSSLParameters(parameters)
+            }
+            clientEngine.success(engine)
+            engine
+          }
+          val builder = http.connectionTo("pekko.example.org")
+            .toPort(binding.localAddress.getPort)
+            .withCustomHttpsConnectionContext(context)
+            .withClientConnectionSettings(settings)
+          val connection = if (protocol == HttpProtocols.`HTTP/2.0`) builder.http2() else builder.https()
+
+          val result = Source.single(HttpRequest(uri = "/"))
+            .via(connection)
+            .mapAsync(1) { response =>
+              Unmarshal(response.entity).to[String].map(body => (response.protocol, response.status, body))
+            }
+            .runWith(Sink.head)
+            .futureValue
+
+          clientEngine.future.futureValue.getApplicationProtocol shouldBe alpn
+          result shouldBe ((protocol, StatusCodes.OK, protocol.value))
+        }
+      } finally binding.terminate(1.second).futureValue
+    }
+
+    "prefer h2 when a TLS client offers HTTP/1.1 before h2" in {
+      import system.dispatcher
+
+      val host = "pekko.example.org"
+      val serverRequest = Promise[HttpRequest]()
+      val binding = Http().newServerAt("localhost", 0)
+        .enableHttps(ExampleHttpContexts.exampleServerContext)
+        .withSettings(ServerSettings(system).withEnableHttp2(true))
+        .bindSync { request =>
+          serverRequest.success(request)
+          HttpResponse(entity = "negotiated response")
+        }
+        .futureValue
+
+      try {
+        val port = binding.localAddress.getPort
+        val settings = ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        val clientEngine = Promise[SSLEngine]()
+        val tls = TLS(
+          () => {
+            val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
+            engine.setUseClientMode(true)
+            val parameters = engine.getSSLParameters
+            parameters.setApplicationProtocols(Array("http/1.1", "h2"))
+            engine.setSSLParameters(parameters)
+            clientEngine.success(engine)
+            engine
+          },
+          closing = TLSClosing.eagerClose)
+
+        // The public HTTP/2 builder would replace this client's offer with h2 only.
+        val connection = Http2Blueprint
+          .clientStack(settings, system.log, NoOpTelemetry, "https", Uri.Authority(Uri.Host(host), port))
+          .atop(Http2Blueprint.unwrapTls)
+          .atop(tls)
+          .join(settings.transport.connectTo(host, port, settings))
+
+        val result = Source.single(HttpRequest(uri = "/alpn-priority"))
+          .via(connection)
+          .mapAsync(1) { response =>
+            Unmarshal(response.entity).to[String].map(body => (response.protocol, response.status, body))
+          }
+          .runWith(Sink.head)
+          .futureValue
+
+        val engine = clientEngine.future.futureValue
+        engine.getSSLParameters.getApplicationProtocols.toList shouldBe List("http/1.1", "h2")
+        engine.getApplicationProtocol shouldBe "h2"
+
+        val request = serverRequest.future.futureValue
+        request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        request.uri.path.toString shouldBe "/alpn-priority"
+        result shouldBe ((HttpProtocols.`HTTP/2.0`, StatusCodes.OK, "negotiated response"))
+      } finally binding.terminate(1.second).futureValue
+    }
+
     "support simple round-trips" in new TestSetup {
       sendClientRequest(
         HttpRequest(
@@ -90,6 +197,108 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       val response = expectClientResponse()
       Unmarshal(response.entity).to[String].futureValue shouldBe "pong"
       response.attribute(requestIdAttr).get.id shouldBe "request-1"
+    }
+    "decode a streamed request with built-in gzip over HTTP/2" in new TestSetup {
+      import pekko.http.scaladsl.coding.Coders.Gzip
+      import pekko.http.scaladsl.server.Directives._
+      import pekko.http.scaladsl.server.Route
+
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      val first = ByteString("first part ")
+      val second = ByteString("second part")
+      val request = HttpRequest(
+        method = HttpMethods.POST,
+        entity = HttpEntity(contentType, Source(List(first, second))))
+
+      try {
+        sendClientRequest(Gzip.encodeMessage(request))
+
+        val incoming = expectServerRequest()
+        incoming.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        val encoding = incoming.request.header[headers.`Content-Encoding`]
+        encoding shouldBe Some(headers.`Content-Encoding`(HttpEncodings.gzip))
+        incoming.request.entity.isStrict shouldBe false
+
+        val decode = Route.toFunction(decodeRequestWith(Gzip) {
+          entity(as[ByteString]) { decoded => complete(HttpEntity(contentType, decoded)) }
+        })
+        incoming.sendResponse(decode(incoming.request).futureValue)
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        response.entity.toStrict(3.seconds).futureValue shouldBe HttpEntity(contentType, first ++ second)
+
+        clientRequestsOut.sendComplete()
+        clientResponsesIn.request(1).expectComplete()
+      } finally binding.terminate(1.second).futureValue
+    }
+    "preserve a complete streamed response after the server closes a TLS connection" in new TestSetup {
+      override def clientSettings: ClientConnectionSettings =
+        super.clientSettings.withStreamCancellationDelay(100.millis)
+
+      val first = ByteString("first part ")
+      val last = ByteString("last part")
+
+      try {
+        sendClientRequest(HttpRequest(uri = "/drain"))
+        val serverRequest = expectServerRequest()
+        serverRequest.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        serverRequest.sendResponse(HttpResponse(
+          entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source(List(first, last)))))
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        response.entity.isChunked shouldBe true
+
+        binding.terminate(3.seconds).futureValue(timeout(5.seconds))
+        clientResponsesIn.expectComplete()
+        // No entity subscription until the server has terminated and the client's response stream has closed.
+        response.entity.toStrict(3.seconds).futureValue(timeout(5.seconds)).data shouldBe (first ++ last)
+      } finally {
+        if (!binding.whenTerminated.isCompleted)
+          binding.terminate(1.second).futureValue(timeout(5.seconds))
+      }
+    }
+    "complete the HTTP/2 request entity only after the upload source completes" in new TestSetup {
+      val body = ByteString("monthly summary")
+      val trailer = headers.RawHeader("x-upload-result", "complete")
+      val last = HttpEntity.LastChunk(trailer = Seq(trailer))
+      val terminal = Promise[HttpEntity.ChunkStreamPart]()
+      val entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`,
+        Source.single[HttpEntity.ChunkStreamPart](HttpEntity.Chunk(body)).concat(Source.future(terminal.future)))
+
+      try {
+        sendClientRequest(HttpRequest(HttpMethods.POST, "/upload", headers.Trailer(Seq(trailer.name)) :: Nil, entity))
+        val serverRequest = expectServerRequest()
+        serverRequest.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        serverRequest.request.method shouldBe HttpMethods.POST
+        val firstData = Promise[Done]()
+        val received = serverRequest.request.entity.dataBytes.runFold(ByteString.empty) { (all, bytes) =>
+          firstData.trySuccess(Done)
+          all ++ bytes
+        }
+
+        val bodyCompletion = TestProbe()
+        received.onComplete(_ => bodyCompletion.ref ! Done)(ExecutionContext.parasitic)
+        firstData.future.futureValue
+        // Having received data does not by itself complete the request stream.
+        bodyCompletion.expectNoMessage(100.millis)
+        received.isCompleted shouldBe false
+        terminal.success(last)
+        received.futureValue shouldBe body
+
+        serverRequest.sendResponse(HttpResponse(entity = "received"))
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe "received"
+      } finally {
+        terminal.trySuccess(last)
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
     }
     "preserve repeated Set-Cookie field order across an HTTP/2 response" in new TestSetup {
       try {
@@ -111,6 +320,36 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       } finally {
         clientRequestsOut.sendComplete()
         binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+    "preserve Allow without sending content on an HTTP/2 HEAD 405 response" in new TestSetup {
+      override def serverSettings: ServerSettings = super.serverSettings.withTransparentHeadRequests(false)
+
+      override def handler: HttpRequest => Future[HttpResponse] = {
+        import Directives._
+        Route.toFunction(
+          path("report") {
+            post { complete("updated") }
+          })
+      }
+
+      def rejected(method: HttpMethod): HttpResponse = {
+        sendClientRequest(HttpRequest(method, "/report"))
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.MethodNotAllowed
+        response.headers.count(_.is("allow")) shouldBe 1
+        response.header[headers.Allow].map(_.methods.map(_.value)) shouldBe Some(Seq("POST"))
+        response
+      }
+
+      try {
+        rejected(HttpMethods.HEAD).entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+        val getBody = rejected(HttpMethods.GET).entity.toStrict(3.seconds).futureValue.data
+        getBody shouldBe ByteString("HTTP method not allowed, supported methods: POST")
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
     "wait for the streamed response to finish when discarding and then serve another request" in new TestSetup {
@@ -264,6 +503,56 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "preserve the charset of a streamed HTTP/2 text response" in new TestSetup {
+      try {
+        val charset = HttpCharsets.`ISO-8859-1`
+        val contentType = ContentType(MediaTypes.`text/plain`, charset)
+        val body = Source(List(ByteString("caf"), ByteString("\u00e9", StandardCharsets.ISO_8859_1)))
+
+        sendClientRequest(HttpRequest(uri = "/cafe"))
+        val serverRequest = expectServerRequest()
+        serverRequest.sendResponse(HttpResponse(entity = HttpEntity(contentType, body)))
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        response.entity shouldBe a[HttpEntity.Chunked]
+        response.entity.contentType shouldBe contentType
+        val javaEntity: pekko.http.javadsl.model.HttpEntity = response.entity
+        javaEntity.getContentType.getCharsetOption shouldBe java.util.Optional.of(charset)
+        Unmarshal(response.entity).to[String].futureValue shouldBe "caf\u00e9"
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
+    "keep typed Accept-Encoding out of streamed response trailers" in new TestSetup {
+      val body = ByteString("monthly summary")
+      val accepted = headers.`Accept-Encoding`(HttpEncodings.gzip)
+      val completion = headers.RawHeader("x-rendering-result", "complete")
+      val parts = Source(List(HttpEntity.Chunk(body), HttpEntity.LastChunk(trailer = List(accepted, completion))))
+      val entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, parts)
+
+      try {
+        sendClientRequest(HttpRequest(uri = "/reports"))
+        expectServerRequest().sendResponse(HttpResponse(entity = entity))
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        val received = response.entity match {
+          case HttpEntity.Chunked(_, chunks) => chunks.runWith(Sink.seq).futureValue
+          case other                         => fail(s"Expected a chunked response, got ${other.getClass.getSimpleName}")
+        }
+        received.collect { case chunk: HttpEntity.Chunk => chunk.data }.foldLeft(ByteString.empty)(_ ++ _) shouldBe body
+        received.collect { case HttpEntity.LastChunk(_, trailer) => trailer } shouldBe Seq(Seq(completion))
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
     "support multiple interleaved concurrent streams" in new TestSetup {
       val reqPub1 = sendClientRequestWithEntityStream("request-1")
 
@@ -405,6 +694,49 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         expectClientResponse().status should be(StatusCodes.InternalServerError)
       }
     }
+
+    "preserve a modeled Cache-Control field and the 404 body over HTTP/1.1 and HTTP/2" in new TestSetup {
+      import system.dispatcher
+
+      override def serverSettings: ServerSettings = super.serverSettings.withEnableHttp2(true)
+
+      override def handler: HttpRequest => Future[HttpResponse] = {
+        import Directives._
+        Route.toFunction {
+          path("missing-report") {
+            get {
+              respondWithHeader(headers.`Cache-Control`(headers.CacheDirectives.`max-age`(60))) {
+                complete(StatusCodes.NotFound, "Report not found")
+              }
+            }
+          }
+        }
+      }
+
+      def verifiedBody(protocol: HttpProtocol)(response: HttpResponse): Future[String] = {
+        response.protocol shouldBe protocol
+        response.status shouldBe StatusCodes.NotFound
+        response.headers.count(_.is("cache-control")) shouldBe 1
+        response.header[headers.`Cache-Control`].map(_.value) shouldBe Some("max-age=60")
+        Unmarshal(response.entity).to[String]
+      }
+
+      try {
+        val request = HttpRequest(uri = "/missing-report")
+        sendClientRequest(request)
+        verifiedBody(HttpProtocols.`HTTP/2.0`)(expectClientResponse()).futureValue shouldBe "Report not found"
+
+        val body = Source.single(request)
+          .via(clientConnectionBuilder.https())
+          .mapAsync(1)(verifiedBody(HttpProtocols.`HTTP/1.1`))
+          .runWith(Sink.head)
+          .futureValue
+        body shouldBe "Report not found"
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
   }
 
   case class ServerRequest(request: HttpRequest, promise: Promise[HttpResponse]) {
@@ -440,12 +772,12 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         .enableHttps(ExampleHttpContexts.exampleServerContext)
         .withSettings(serverSettings)
         .bind(handler).futureValue
-    lazy val clientFlow =
+    lazy val clientConnectionBuilder =
       Http().connectionTo("pekko.example.org")
         .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
         .withClientConnectionSettings(
           clientSettings.withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress)))
-        .http2()
+    lazy val clientFlow = clientConnectionBuilder.http2()
     lazy val clientRequestsOut = TestPublisher.probe[HttpRequest]()
     lazy val clientResponsesIn = TestSubscriber.probe[HttpResponse]()
     Source.fromPublisher(clientRequestsOut)

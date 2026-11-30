@@ -23,16 +23,20 @@ unexpected when coming from a background with non-"streaming first" HTTP Clients
 
 Apache Pekko HTTP's HTTP/2 client disables [server push](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4) on each connection (`SETTINGS_ENABLE_PUSH = 0`).
 
+Stream limits are directional. `pekko.http.client.http2.max-concurrent-streams` sets the limit the client advertises
+for peer-initiated streams. For streams the client initiates, it honors the peer's unsigned
+[`SETTINGS_MAX_CONCURRENT_STREAMS`](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2) value. A zero peer
+limit prevents the client from starting new streams on that connection.
+
 ## Create the client 
 
-There are three mechanisms for a client to establish an HTTP/2 connection. Apache Pekko HTTP supports:
+Apache Pekko HTTP clients support two ways to start an HTTP/2 connection:
 
- - HTTP/2 over TLS 
- - HTTP/2 over a plain TCP connection ("h2c with Prior Knowledge")
+ - HTTP/2 over TLS
+ - Cleartext HTTP/2 with prior knowledge
 
-Apache Pekko HTTP doesn't support:
-
- - HTTP `Upgrade` mechanism
+The client does not implement the legacy HTTP/1.1 `h2c` Upgrade mechanism, which
+[RFC 9113, Section 3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.1) deprecates.
 
 ### HTTP/2 over TLS
 
@@ -50,9 +54,9 @@ to negotiate whether both client and server support HTTP/2.
 Apache Pekko HTTP does not currently support protocol negotiation to fall back to HTTP/1.1 for this API. When the server does not support HTTP/2, the stream will fail.
 ### h2c with Prior Knowledge
 
-The other option is to connect and start communicating in HTTP/2 immediately. You must know beforehand the target server
-supports HTTP/2 over a plain TCP connection. For this reason this approach is known as h2c with
-[Prior Knowledge](https://httpwg.org/specs/rfc7540.html#known-http) of HTTP/2 support.
+With [prior knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3), the client starts speaking HTTP/2
+immediately. It must already know that the target server supports HTTP/2 over a plain TCP connection. No HTTP/1.1
+Upgrade request is sent.
 
 To create a client, use the `Http()` fluent API to connect and use the `http2WithPriorKnowledge()` creator:
 
@@ -65,13 +69,6 @@ Java
 ### HTTP Upgrade mechanism
 
 The Apache Pekko HTTP client doesn't support HTTP/1 to HTTP/2 negotiation over plaintext using the `Upgrade` mechanism.
-
-If the HTTP/2 connection reaches end-of-input normally while a delivered response entity is still open, consuming
-that entity fails with a connection-aborted `IllegalStateException`. Receiving response headers does not guarantee
-that the full response body is available to the application. This also applies when the peer has already ended the
-response stream but some of its data is still buffered and has not reached the application when the connection closes.
-
-This behavior applies only to HTTP/2 client response entities, not to HTTP/2 server request entities.
 
 ## Limiting managed persistent connection lifetime
 
@@ -102,6 +99,90 @@ The default maximum age is `infinite`, which disables age-based retirement. The 
 programmatically with `Http2ClientSettings.withPersistentConnectionMaxAge` and
 `Http2ClientSettings.withPersistentConnectionMaxAgeJitter`.
 
+With either managed persistent HTTP/2 client builder, completing the request source while a connection is
+being established or waiting to reconnect leaves a final buffered, not-yet-dispatched request pending.
+The client can send that request if a connection is established within the configured retry policy.
+This does not replay requests already dispatched to a connection.
+
+## Peer stream concurrency
+
+An HTTP/2 connection stops pulling requests for new streams while it is at the peer's stream limit. If the
+connection already pulled a request when capacity became unavailable, it can hold that one request without
+opening a stream. No additional requests are pulled while waiting for capacity.
+
+The held request can start when capacity becomes available, for example after an active HTTP/2 stream closes
+or the peer raises its stream limit. Response headers alone do not necessarily close a stream.
+
+## Consuming responses after the peer closes
+
+When the client observes clean transport read EOF after a complete HTTP/2 response has arrived, it can still
+deliver the already-received body and trailers. Buffered responses are retained for at most the HTTP/2 client
+`completion-timeout`, or until an earlier connection completion deadline expires. Consume or discard each
+response entity as usual.
+
+For TLS, `pekko.http.client.stream-cancellation-delay` (100 milliseconds by default) gives read completion
+time to reach the HTTP/2 client before the TLS layer's cancellation of the write side. If write cancellation
+arrives first, such as when the delay is disabled, buffered entities can still fail instead of draining.
+
+A clean read close does not make a response complete on its own: a streamed response body whose HTTP/2 stream
+has not ended fails with a connection-aborted `IllegalStateException`. These rules apply to client response
+entities, not server request entities. If dispatched requests never received a final response, a direct client reports failure
+after delivering already-received responses; a managed client uses its normal disconnect handling and does not
+replay dispatched requests.
+
+## Receiving trailers on a zero-length response
+
+An HTTP/2 response that permits content can carry a trailer section even when it declares zero content bytes.
+By default, such a response with `Content-Length: 0` is delivered with a known-empty entity and its trailers
+are not exposed. Enable the following client setting to receive the trailing fields when the initial headers
+leave the response stream open:
+
+```
+pekko.http.client.http2.expose-zero-length-response-trailers = on
+```
+
+The setting is also available as `Http2ClientSettings.withExposeZeroLengthResponseTrailers` in Scala and Java.
+When enabled, consume the chunked entity's chunks and read the trailing fields from the final chunk. Reading
+only the data bytes does not expose trailers. An open response uses a chunked entity even when the peer ends
+the response without trailing fields. A response ended by its initial headers, a HEAD response, and a response
+with a status that disallows content keep their existing entity behavior. The chunked model is not a transfer
+coding on HTTP/2. If an application forwards the entity over HTTP/1.1, it can be rendered with chunked transfer
+coding instead of `Content-Length: 0`.
+
+## HPACK dynamic table insertion
+
+If an outgoing field usually carries a new value, adding it to the HPACK dynamic table can push out entries
+that are more useful. To skip new entries for specific names, set the applicable option:
+
+```hocon
+pekko.http.client.http2.hpack-no-index-headers = ["x-request-id"]
+pekko.http.server.http2.hpack-no-index-headers = ["x-request-id"]
+```
+
+The client option affects outgoing requests; the server option affects outgoing responses. Both apply to the
+corresponding HTTP/2 header and trailer fields. Each list is empty by default. Use literal HTTP field names or the standard `:method`, `:scheme`, `:authority`, `:path` and `:status`
+selectors; matching is case-insensitive and does not change any HTTP/2 field rules. Exact static or dynamic table matches still use
+their index, and available name indexes can still be used. This option uses HPACK's
+[literal without indexing](https://www.rfc-editor.org/rfc/rfc7541.html#section-6.2.2) representation when
+it would otherwise add a new entry. It is a performance option, **not** the HPACK never-indexed
+representation or a confidentiality control. It can make field blocks larger, especially if values repeat.
+Measure with your own traffic before enabling it.
+
+For a field-value-aware strategy, use the shared Java/Scala `HpackIndexingPolicy` SAM in
+`org.apache.pekko.http.javadsl.settings`. Return `true` to skip insertion for that name/value pair.
+The encoder invokes the policy only when it would otherwise insert the field. Callbacks must be
+non-blocking; a programmatic policy instance can be shared by concurrent connections and must be
+thread-safe. Combine decisions in a lambda when needed.
+
+Use `withHpackIndexingPolicy` on the Scala HTTP/2 client or server settings, Java
+`Http2ClientSettings`, or Java `Http2ServerSettings`. A programmatic policy replaces that role's configured name list.
+On either Java settings type, `getHpackIndexingPolicy` returns the effective policy, including one derived from
+configured header names, or an empty `Optional` if neither a policy nor names are configured.
+A framework can read this policy once while configuring the HTTP/2 settings, then explicitly combine its own
+decision with the user's policy before installing the combined callback.
+The field names and values passed to a custom policy are the outbound values; the policy
+does not change their representation or normalization.
+
 ## Request-response ordering
 
 For HTTP/2 connections the responses are not guaranteed to arrive in the same order that the requests were emitted to
@@ -121,3 +202,53 @@ Java
 :  @@snip [HttpClientExampleDocTest.java](/docs/src/test/java/docs/http/javadsl/Http2ClientApp.java) { #response-future-association }
 
 Connection-specific headers set on the model are dropped with a warning when sent over HTTP/2.
+
+The `:authority` pseudo-header carries only the selected host and optional port. [RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1)
+requires omitting URI userinfo for `http` and `https`. Pekko HTTP applies that rule to every scheme:
+requests using other schemes also no longer send URI userinfo in `:authority`. The request URI model is unchanged.
+
+## Server-wide OPTIONS requests
+
+By default, the HTTP/2 client keeps the existing `/` target for an `OPTIONS` request to an absolute HTTP or HTTPS URI
+with no path or query, such as `https://example.com`. Enable server-wide OPTIONS only on connections to peers that
+accept the asterisk-form target ([RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1)).
+
+With this option enabled, the authority-only `OPTIONS` request uses `*`. An explicit trailing slash still targets
+the root resource, and a query component, including an explicitly empty query, is preserved. Other request methods
+are unchanged. An explicit `Raw-Request-URI` still takes precedence.
+
+To opt in for one connection, start with an existing `ActorSystem` named `system` (implicit in the Scala example)
+and pass the updated client settings to the outgoing connection builder:
+
+**Scala**
+
+```scala
+import org.apache.pekko.http.scaladsl.Http
+import org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings
+
+val defaults = ClientConnectionSettings(system)
+val settings = defaults.withHttp2Settings(defaults.http2Settings.withSendAsteriskOptions(true))
+val connection = Http().connectionTo("example.com").withClientConnectionSettings(settings).http2()
+```
+
+**Java**
+
+```java
+import org.apache.pekko.http.javadsl.Http;
+import org.apache.pekko.http.javadsl.settings.ClientConnectionSettings;
+
+ClientConnectionSettings defaults = ClientConnectionSettings.create(system);
+ClientConnectionSettings settings =
+    defaults.withHttp2Settings(defaults.getHttp2Settings().withSendAsteriskOptions(true));
+var connection = Http.get(system).connectionTo("example.com")
+    .withClientConnectionSettings(settings)
+    .http2();
+```
+
+The programmatic option affects only the builder it configures. Alternatively, set
+`pekko.http.client.http2.send-asterisk-options = on` in the client actor system's configuration to enable it by
+default for direct and managed HTTP/2 connections using settings created from that configuration. A framework
+that supplies its own client settings must pass the opt-in setting itself.
+
+Neither approach changes HTTP/1.1 or enables server-side handling; the receiving peer must already support
+server-wide OPTIONS.

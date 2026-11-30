@@ -36,13 +36,19 @@ In order to prevent the server from becoming overloaded with trying to prepare `
 high numbers of potentially very small ranges the directive rejects requests requesting more than `rangeCountLimit`
 ranges with a @apidoc[TooManyRangesRejection].
 Requests with unsatisfiable ranges are rejected with an @apidoc[UnsatisfiableRangeRejection].
+The default `416 Range Not Satisfiable` response includes `Content-Range` only when the complete
+length of the selected representation is known.
 
 The `withRangeSupport()` form (without parameters) uses the `range-coalescing-threshold` and `range-count-limit`
 settings from the `pekko.http.routing` configuration.
 
 This directive is transparent to non-`GET` requests.
 
-See also: [RFC 7233](https://tools.ietf.org/html/rfc7233)
+Pekko HTTP recognizes the `bytes` range unit case-insensitively in `Range`, `Accept-Ranges`, and
+`Content-Range`. It also recognizes the reserved `none` value in `Accept-Ranges` case-insensitively.
+Modeled values render the recognized names in lowercase.
+
+See also: [RFC 9110, Section 14](https://www.rfc-editor.org/rfc/rfc9110.html#section-14).
 
 ## Example
 

@@ -38,7 +38,7 @@ import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model.HttpMethods._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ `User-Agent`, Accept, Age, Date, Host, Server }
-import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings, ServerSettings }
+import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings, ParserSettings, ServerSettings }
 import pekko.io.Tcp.SO
 import pekko.stream.scaladsl._
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
@@ -55,6 +55,81 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
   import system.dispatcher
 
   "The HTTP/1.1 connection" should {
+    "finish a bodyless 304 before sending another GET on the same connection" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val etag = headers.ETag("edition-1")
+      val condition = headers.`If-None-Match`(etag.etag)
+      val get = HttpRequest(GET, "/edition")
+      val expectedBody = ByteString("current edition")
+
+      val handler = Flow[HttpRequest].map { request =>
+        if (request.header[headers.`If-None-Match`].contains(condition))
+          HttpResponse(status = StatusCodes.NotModified, headers = List(etag))
+        else
+          HttpResponse(headers = List(etag), entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, expectedBody))
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        val first = responses.pull()
+        requests.sendNext(get.addHeader(condition))
+        val (notModified, emptyBody) = first.awaitResult(timeout).get
+        notModified.status shouldBe StatusCodes.NotModified
+        notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        notModified.header[headers.ETag] shouldBe Some(etag)
+        emptyBody shouldBe ByteString.empty
+
+        // Send the next request only after the first entity stream completed.
+        val second = responses.pull()
+        requests.sendNext(get)
+        val (ok, body) = second.awaitResult(timeout).get
+        ok.status shouldBe StatusCodes.OK
+        ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        body shouldBe expectedBody
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
+    }
+
+    "preserve request data chunk extensions over HTTP/1.1" in Utils.assertAllStagesStopped {
+      val chunks: List[ChunkStreamPart] =
+        List(Chunk(ByteString("first"), "label=sample;part=first"), Chunk("second"), LastChunk)
+      val received = Promise[Seq[ChunkStreamPart]]()
+      val host = "127.0.0.1"
+      val binding = Http().newServerAt(host, 0).bind { request =>
+        request.entity match {
+          case entity: Chunked if request.protocol == HttpProtocols.`HTTP/1.1` =>
+            entity.chunks.runWith(Sink.seq).map { parts =>
+              received.success(parts)
+              HttpResponse()
+            }
+          case _ => Future.failed(new IllegalStateException("Expected an HTTP/1.1 chunked request"))
+        }
+      }.futureValue
+
+      try {
+        val request =
+          HttpRequest(POST, "/chunk-extensions",
+            entity = Chunked(ContentTypes.`application/octet-stream`, Source(chunks)))
+        val response = Source.single(request)
+          .via(Http().outgoingConnection(host, binding.localAddress.getPort))
+          .runWith(Sink.head).futureValue
+
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.status shouldBe StatusCodes.OK
+        received.future.futureValue shouldBe chunks
+      } finally binding.terminate(3.seconds.dilated).futureValue
+    }
+
     "preserve the order of repeated list-valued fields in an HTTP/1.1 POST" in Utils.assertAllStagesStopped {
       // X-Menu-Selection is an application list field (#token); its values are processed in order.
       val body = ByteString("spring menu")
@@ -92,6 +167,37 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
+    "keep registered custom methods that differ only by case distinct" in Utils.assertAllStagesStopped {
+      val methodNames = List("BOLT", "Bolt")
+      val methods = methodNames.map(name =>
+        HttpMethod.custom(
+          name, safe = true, idempotent = true, requestEntityAcceptance = RequestEntityAcceptance.Disallowed,
+          contentLengthAllowed = true))
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      val parserSettings = ParserSettings.forServer(system).withCustomMethods(methods: _*)
+      val settings = ServerSettings(system).withParserSettings(parserSettings)
+      val binding = Http().newServerAt(host, 0).withSettings(settings).bind { request =>
+        request.discardEntityBytes().future.map(_ => HttpResponse(entity = request.method.value))
+      }.awaitResult(timeout)
+
+      try {
+        val received = Source(methods)
+          .map(method => HttpRequest(method = method, uri = "/method", protocol = HttpProtocols.`HTTP/1.1`))
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.entity.toStrict(timeout).map { entity =>
+              (response.status, response.protocol, entity.data.utf8String)
+            }
+          }
+          .runWith(Sink.seq)
+
+        received.awaitResult(timeout) shouldEqual methodNames.map { name =>
+          (StatusCodes.OK, HttpProtocols.`HTTP/1.1`, name)
+        }
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
     "preserve GET response bodies on a connection reused for HEAD" in Utils.assertAllStagesStopped {
       val host = "127.0.0.1"
       val timeout = 3.seconds.dilated
@@ -122,6 +228,76 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
           (StatusCodes.Accepted, Some(pending.length.toLong), ""),
           (StatusCodes.OK, Some(after.length.toLong), after))
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
+    "preserve pre-encoded GET metadata on HEAD without sending a body" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      // A fixed gzip member containing "hello"; the test treats its bytes as opaque.
+      val encoded = ByteString(java.util.Base64.getDecoder.decode("H4sIAAAAAAAA/wEFAPr/aGVsbG+GphA2BQAAAA=="))
+      val representation = HttpResponse(
+        headers = List(headers.RawHeader("Content-Encoding", "gzip")),
+        entity = Default(ContentTypes.`text/plain(UTF-8)`, encoded.length.toLong, Source.single(encoded)))
+      val binding = Http().newServerAt(host, 0).bindSync(_ => representation).awaitResult(timeout)
+      try {
+        val requests = List(HttpRequest(HEAD, "/encoded"), HttpRequest(GET, "/encoded"))
+        val received = Source(requests)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.status shouldBe StatusCodes.OK
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            response.header[headers.`Content-Encoding`].map(_.value) shouldBe Some("gzip")
+            response.entity.contentLengthOption shouldBe Some(28L)
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _)
+          }
+          .runWith(Sink.seq)
+
+        received.awaitResult(timeout) shouldEqual Seq(ByteString.empty, encoded)
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
+    "receive a declared ETag only after the streamed HTTP/1.1 response body" in Utils.assertAllStagesStopped {
+      val body = ByteString("report")
+      val etag = headers.ETag(headers.EntityTag("report-v1"))
+      val terminal = LastChunk(trailer = List(etag))
+      val releaseTrailer = Promise[LastChunk]()
+      val response = HttpResponse(
+        headers = List(headers.Trailer(Seq("ETag"))),
+        entity = Chunked(ContentTypes.`application/octet-stream`,
+          Source.single(Chunk(body))
+            .concat(Source.future(releaseTrailer.future))))
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      val binding = Http().newServerAt(host, 0).bindSync(_ => response).awaitResult(timeout)
+      try {
+        val received = Source.single(HttpRequest(uri = "/report"))
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { result =>
+            result.status shouldBe StatusCodes.OK
+            result.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            result.header[headers.Trailer].map(_.values) shouldBe Some(Seq("ETag"))
+            result.headers.exists(_.is("etag")) shouldBe false
+            result.entity match {
+              case chunked: Chunked =>
+                val parts = chunked.chunks.runWith(Sink.queue())
+                val observed = for {
+                  first <- parts.pull()
+                  _ = first shouldBe Some(Chunk(body))
+                  _ = releaseTrailer.success(terminal)
+                  last <- parts.pull()
+                  _ = last shouldBe Some(terminal)
+                  end <- parts.pull()
+                } yield end shouldBe None
+                observed.andThen { case _ => parts.cancel() }
+              case other => fail(s"Expected a chunked response entity, got $other")
+            }
+          }
+          .runWith(Sink.head)
+        received.awaitResult(timeout)
+      } finally {
+        val _ = releaseTrailer.trySuccess(terminal)
+        binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
     }
 
     "preserve a declared trailer in an HTTP/1.1 response without body data" in Utils.assertAllStagesStopped {
@@ -674,13 +850,13 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
           toStrict(response.entity) shouldEqual HttpEntity("yeah")
 
           val request2 = HttpRequest(uri = s"http://$hostname:$port/abc")
-          Http().singleRequest(request2, settings = settings)
+          val response2Fut = Http().singleRequest(request2, settings = settings)
           serverInSub.request(1)
           serverIn.expectNext().uri shouldEqual Uri(s"http://$hostname:$port/abc")
 
-          serverOutSub.sendNext(HttpResponse(entity = "yeah"))
-          val response2 = responseFut.awaitResult(1.second.dilated)
-          toStrict(response2.entity) shouldEqual HttpEntity("yeah")
+          serverOutSub.sendNext(HttpResponse(entity = "second response"))
+          val response2 = response2Fut.awaitResult(1.second.dilated)
+          toStrict(response2.entity).data shouldEqual ByteString("second response")
 
           serverIn.expectComplete()
           serverOutSub.expectCancellation()
@@ -731,26 +907,31 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
       }
     }
 
-    "preserve token-valued chunk extensions through an HTTP/1.1 response" in Utils.assertAllStagesStopped {
-      val parts = List(Chunk(ByteString("spring menu"), "label=spring;part=first"), LastChunk)
-      val entity = Chunked(ContentTypes.`application/octet-stream`, Source(parts))
-      val host = "127.0.0.1"
-      val timeout = 3.seconds.dilated
-      val binding = Http().newServerAt(host, 0).bindSync(_ => HttpResponse(entity = entity)).awaitResult(timeout)
-      try {
-        val received = Source.single(HttpRequest(uri = "/menu"))
-          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
-          .mapAsync(1) { response =>
-            response.status shouldBe StatusCodes.OK
-            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
-            response.entity match {
-              case chunked: Chunked => chunked.chunks.runWith(Sink.seq)
-              case other            => fail(s"Expected a chunked response entity, got $other")
+    for ((kind, extension) <- Seq(
+        "token-valued" -> "label=spring;part=first",
+        "quoted" -> """label="spring menu";part=first""",
+        "quoted-pair" -> """label="spring \"menu\"";part=first""")) {
+      s"preserve $kind chunk extensions through an HTTP/1.1 response" in Utils.assertAllStagesStopped {
+        val parts = List(Chunk(ByteString("spring menu"), extension), LastChunk)
+        val entity = Chunked(ContentTypes.`application/octet-stream`, Source(parts))
+        val host = "127.0.0.1"
+        val timeout = 3.seconds.dilated
+        val binding = Http().newServerAt(host, 0).bindSync(_ => HttpResponse(entity = entity)).awaitResult(timeout)
+        try {
+          val received = Source.single(HttpRequest(uri = "/menu"))
+            .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+            .mapAsync(1) { response =>
+              response.status shouldBe StatusCodes.OK
+              response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+              response.entity match {
+                case chunked: Chunked => chunked.chunks.runWith(Sink.seq)
+                case other            => fail(s"Expected a chunked response entity, got $other")
+              }
             }
-          }
-          .runWith(Sink.head)
-        received.awaitResult(timeout) shouldEqual parts
-      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+            .runWith(Sink.head)
+          received.awaitResult(timeout) shouldEqual parts
+        } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
     }
 
     "complete a request/response when request has `Connection: close` set" in Utils.assertAllStagesStopped {

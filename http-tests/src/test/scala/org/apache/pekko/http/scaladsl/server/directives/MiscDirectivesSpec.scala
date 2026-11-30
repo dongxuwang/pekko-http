@@ -24,7 +24,9 @@ import org.apache.pekko
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.server.util.VarArgsFunction1
+import pekko.stream.scaladsl.Source
 import pekko.testkit._
+import pekko.util.ByteString
 
 class MiscDirectivesSpec extends RoutingSpec {
 
@@ -73,6 +75,25 @@ class MiscDirectivesSpec extends RoutingSpec {
   }
 
   "the selectPreferredLanguage directive" should {
+    "select the same language from split and comma-combined Accept-Language fields over HTTP/1.1" in {
+      val route = extractRequest { request =>
+        selectPreferredLanguage(Language("fr"), Language("de")) { language =>
+          // Observe the parsed field count to distinguish the split and combined requests.
+          complete(s"${request.headers[`Accept-Language`].size}:$language")
+        }
+      }
+      val split = List(RawHeader("Accept-Language", "fr;q=0.3"), RawHeader("Accept-Language", "de;q=0.9"))
+      val combined = List(RawHeader("Accept-Language", "fr;q=0.3, de;q=0.9"))
+
+      for ((requestHeaders, expected) <- List(split -> "2:de", combined -> "1:de")) {
+        Get().withHeaders(requestHeaders) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe StatusCodes.OK
+          responseAs[String] shouldBe expected
+        }
+      }
+    }
+
     "Accept-Language: de, en".test { selectFrom =>
       selectFrom("de", "en") shouldEqual "de"
       selectFrom("en", "de") shouldEqual "en"
@@ -92,6 +113,11 @@ class MiscDirectivesSpec extends RoutingSpec {
       selectFrom("de-DE", "hu") shouldEqual "de-DE"
       selectFrom("hu", "es") shouldEqual "hu"
       selectFrom("es", "hu") shouldEqual "es"
+    }
+    "Accept-Language: dE-dE;q=0.9, fr;q=0.7, de;q=0.5".test { selectFrom =>
+      // Basic Filtering matches a subtag prefix; it does not skip the script subtag.
+      selectFrom("fr", "de-DE-1996") shouldEqual "de-DE-1996"
+      selectFrom("de-Latn-DE", "fr") shouldEqual "fr"
     }
     "Accept-Language: en, *;q=.5, de;q=0".test { selectFrom =>
       selectFrom("es", "de") shouldEqual "es"
@@ -132,6 +158,28 @@ class MiscDirectivesSpec extends RoutingSpec {
       Post("/abc", entityOfSize(501)) ~> Route.seal(route) ~> check {
         status shouldEqual StatusCodes.ContentTooLarge
         entityAs[String] should include("exceeded size limit")
+      }
+    }
+
+    "accept and consume each request entity shape at the exact byte limit" in {
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      val parts = List(ByteString("th"), ByteString("\u00e9"))
+      val body = parts.reduce(_ ++ _)
+      val route = withSizeLimit(body.length.toLong) {
+        entity(as[String]) { text =>
+          complete(text)
+        }
+      }
+      val entities: List[(String, RequestEntity)] = List(
+        "strict" -> HttpEntity.Strict(contentType, body),
+        "known-length streamed" -> HttpEntity.Default(contentType, body.length.toLong, Source(parts)),
+        "chunked" -> HttpEntity.Chunked.fromData(contentType, Source(parts)))
+
+      for ((shape, requestEntity) <- entities) withClue(s"$shape: ") {
+        Post("/abc", requestEntity) ~> route ~> check {
+          status shouldEqual StatusCodes.OK
+          responseAs[String] shouldEqual body.utf8String
+        }
       }
     }
 

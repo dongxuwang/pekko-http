@@ -21,6 +21,7 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.HttpCharsets._
 import pekko.http.scaladsl.model.MediaTypes._
+import pekko.http.scaladsl.server.CharsetNegotiator
 import pekko.http.scaladsl.server.ContentNegotiator.Alternative
 import pekko.http.scaladsl.server.MediaTypeNegotiator
 import pekko.http.scaladsl.server.util.VarArgsFunction1
@@ -111,6 +112,37 @@ class ContentNegotiationSpec extends AnyFreeSpec with Matchers {
       accept(`text/plain`.withCharset(`UTF-16`)) should reject
     }
 
+    "Accept-Charset: UTF-8;q=0".test { accept =>
+      accept(`text/plain`) should reject
+      accept(`text/plain`.withCharset(`UTF-8`)) should reject
+    }
+
+    "Accept-Charset: UTF-8;q=0, *;q=0.5".test { accept =>
+      accept(`text/plain`) should select(`text/plain`.withCharset(`UTF-16`))
+      accept(`text/plain`.withCharset(`UTF-8`)) should reject
+    }
+
+    "Accept-Charset: UTF-16;q=0.3, *;q=0.9".test { accept =>
+      accept(`text/plain`) should select(`text/plain`.withCharset(`UTF-8`))
+    }
+
+    "Accept-Charset: UTF-8;q=0.3, *;q=0.9".test { accept =>
+      accept(`text/plain`) should select(`text/plain`.withCharset(`UTF-16`))
+    }
+
+    "Accept-Charset: UTF-16;q=0.9, *;q=0.3".test { accept =>
+      accept(`text/plain`) should select(`text/plain`.withCharset(`UTF-16`))
+    }
+
+    "Accept-Charset: UTF-16;q=0.5, *;q=0.5".test { accept =>
+      accept(`text/plain`) should select(`text/plain`.withCharset(`UTF-16`))
+    }
+
+    """Accept: text/plain, image/gif;q=0.5
+      |Accept-Charset: *;q=0""".test { accept =>
+      accept(`text/plain`, `image/gif`) should select(`image/gif`)
+    }
+
     "Accept-Charset: *;q=0.1".test { accept =>
       accept(`text/plain`) should select(`text/plain`.withCharset(`UTF-8`))
       accept(`image/gif`) should select(`image/gif`)
@@ -188,7 +220,7 @@ class ContentNegotiationSpec extends AnyFreeSpec with Matchers {
         `text/html`.withParams(Map("level" -> "1", "format" -> "flowed")).withCharset(`UTF-8`))
     }
 
-    // https://tools.ietf.org/html/rfc7231#section-5.3.2
+    // Exercises the media range precedence rules in RFC 9110 section 12.5.1.
     "Correctly calculate qValues" in {
       val negotiator = new MediaTypeNegotiator(parseHeaders(
         "Accept: text/*;q=0.3, text/html;q=0.7, text/html;level=1, text/html;level=2;q=0.4, */*;q=0.5"))
@@ -199,6 +231,93 @@ class ContentNegotiationSpec extends AnyFreeSpec with Matchers {
       negotiator.qValueFor(`image/jpeg`) should be(0.5f)
       negotiator.qValueFor(`text/html`.withParams(Map("level" -> "2"))) should be(0.4f)
       negotiator.qValueFor(`text/html`.withParams(Map("level" -> "3"))) should be(0.7f)
+    }
+
+    "match Accept parameter names across case during response negotiation" in {
+      val flowed = `text/plain`.withParams(Map("format" -> "flowed"))
+      val fixed = `text/plain`.withParams(Map("format" -> "fixed"))
+      for (range <- Seq("text/plain", "text/*", "*/*")) {
+        val negotiator = new MediaTypeNegotiator(parseHeaders(s"Accept: $range;Format=flowed;q=0.8, $range;q=0.5"))
+        val preferred = negotiator.acceptedMediaRanges.head
+        preferred.params shouldBe Map("Format" -> "flowed")
+        preferred.matches(flowed) shouldBe false // the public generic matcher used by unmarshalling is unchanged
+        preferred.matches(`text/plain`.withParams(Map("Format" -> "flowed"))) shouldBe true
+        negotiator.qValueFor(flowed) shouldBe 0.8f
+        negotiator.qValueFor(fixed) shouldBe 0.5f
+      }
+    }
+
+    "prefer exact Accept parameter names and handle ambiguous case aliases consistently" in {
+      val negotiator = new MediaTypeNegotiator(parseHeaders("Accept: text/plain;Format=flowed;q=0.8, text/plain;q=0.5"))
+      negotiator.qValueFor(`text/plain`.withParams(Map("Format" -> "flowed", "format" -> "fixed"))) shouldBe 0.8f
+      negotiator.qValueFor(`text/plain`.withParams(Map("Format" -> "fixed", "format" -> "flowed"))) shouldBe 0.5f
+      negotiator.qValueFor(`text/plain`.withParams(Map("format" -> "flowed", "FORMAT" -> "flowed"))) shouldBe 0.8f
+      negotiator.qValueFor(`text/plain`.withParams(Map("format" -> "flowed", "FORMAT" -> "fixed"))) shouldBe 0.5f
+      negotiator.qValueFor(`text/plain`.withParams(Map("FORMAT" -> "fixed", "format" -> "flowed"))) shouldBe 0.5f
+    }
+
+    "apply the existing charset exception to Accept parameter names regardless of case" in {
+      for (key <- Seq("charset", "Charset")) {
+        val exact = new MediaTypeNegotiator(parseHeaders(s"Accept: text/plain;$key=UTF-8;q=0.8, text/plain;q=0.5"))
+        val wildcard = new MediaTypeNegotiator(parseHeaders(s"Accept: text/*;$key=UTF-8;q=0.8, text/*;q=0.5"))
+        exact.acceptedMediaRanges.head.params shouldBe Map(key -> "UTF-8")
+        exact.acceptedMediaRanges.head.matches(`text/plain`) shouldBe (key == "charset")
+        exact.qValueFor(`text/plain`) shouldBe 0.8f
+        wildcard.qValueFor(`text/plain`) shouldBe 0.5f
+      }
+    }
+  }
+
+  "Picking from application-supported charsets" - {
+    "honors a higher wildcard without selecting an explicitly excluded charset" in {
+      val request = HttpRequest(headers = parseHeaders("Accept-Charset: UTF-8;q=0, ISO-8859-1;q=0.4, *;q=0.8"))
+
+      val offered = List(`UTF-8`, `UTF-16LE`, `ISO-8859-1`)
+      val selected = new CharsetNegotiator(request.headers).pickCharset(offered)
+
+      selected shouldBe Some(`UTF-16LE`)
+      val negotiator = new CharsetNegotiator(request.headers)
+      negotiator.pickCharset(List(`UTF-16BE`, `UTF-16LE`)) shouldBe Some(`UTF-16BE`)
+      negotiator.pickCharset(List(`UTF-8`, `ISO-8859-1`)) shouldBe Some(`ISO-8859-1`)
+      negotiator.pickCharset(List(`UTF-8`)) shouldBe None
+    }
+
+    "prefers a named charset at equal quality, then honors the offered order" in {
+      val negotiator = new CharsetNegotiator(
+        parseHeaders("Accept-Charset: UTF-8;q=0.5, latin1;q=0.5, *;q=0.5"))
+
+      negotiator.pickCharset(List(`UTF-16`, `ISO-8859-1`, `UTF-8`)) shouldBe Some(`ISO-8859-1`)
+      negotiator.pickCharset(List(`UTF-16`, `UTF-8`, `ISO-8859-1`)) shouldBe Some(`UTF-8`)
+      negotiator.pickBest shouldBe Some(`UTF-8`)
+    }
+
+    "uses the first offered charset when there are no client preferences" in {
+      val negotiator = new CharsetNegotiator(Nil)
+      negotiator.pickCharset(List(`ISO-8859-1`, `UTF-8`)) shouldBe Some(`ISO-8859-1`)
+      negotiator.pickCharset(Nil) shouldBe None
+      negotiator.pickBest shouldBe Some(`UTF-8`)
+    }
+
+    "does not select a charset outside the offered alternatives" in {
+      val negotiator = new CharsetNegotiator(parseHeaders("Accept-Charset: UTF-8, latin1;q=0.5"))
+      negotiator.pickCharset(List(`ISO-8859-1`, `UTF-8`)) shouldBe Some(`UTF-8`)
+      negotiator.pickCharset(List(`UTF-16`, `ISO-8859-1`)) shouldBe Some(`ISO-8859-1`)
+      negotiator.pickCharset(List(`UTF-16`)) shouldBe None
+    }
+
+    "lets the application encode the entity in the selected charset" in {
+      val request = HttpRequest(headers = parseHeaders("Accept-Charset: UTF-8;q=0, *;q=0.8"))
+
+      // #pick-charset
+      val offered = List(`UTF-8`, `ISO-8859-1`)
+      val entity = new CharsetNegotiator(request.headers).pickCharset(offered).map { charset =>
+        HttpEntity(`text/plain`.withCharset(charset), "café")
+      }
+      // #pick-charset
+
+      val selected = entity.getOrElse(fail("no acceptable charset"))
+      selected.contentType shouldBe `text/plain`.withCharset(`ISO-8859-1`)
+      selected.data shouldBe ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
     }
   }
 

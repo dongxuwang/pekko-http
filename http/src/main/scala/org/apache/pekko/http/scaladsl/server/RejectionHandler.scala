@@ -18,6 +18,7 @@ import scala.collection.immutable
 import scala.reflect.ClassTag
 
 import org.apache.pekko
+import pekko.http.impl.engine.ws.Handshake
 import pekko.http.scaladsl.marshalling.ToResponseMarshallable
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
@@ -167,6 +168,29 @@ object RejectionHandler {
     }
   }
 
+  // On the default rejection path only, recognize an ordinary version offer from the modeled headers.
+  // The normal WebSocket upgrade validation and all application route selection stay unchanged.
+  private def shouldAdvertiseWebSocketVersion(request: HttpRequest): Boolean =
+    request.method == HttpMethods.GET &&
+    request.protocol == HttpProtocols.`HTTP/1.1` &&
+    request.entity.isKnownEmpty &&
+    request.headers.exists {
+      case upgrade: Upgrade => upgrade.hasWebSocket
+      case _                => false
+    } &&
+    request.header[Connection].exists(_.hasUpgrade) &&
+    request.header[Host].exists(!_.isEmpty) &&
+    (request.headers.filter(_.is(`Sec-WebSocket-Version`.lowercaseName)) match {
+      // RFC 6455 sections 4.3 and 11.3.5: clients offer one version; servers can advertise several.
+      case Seq(version: `Sec-WebSocket-Version`)
+          if version.versions.size == 1 && !version.hasVersion(Handshake.CurrentWebSocketVersion) =>
+        request.headers.filter(_.is(`Sec-WebSocket-Key`.lowercaseName)) match {
+          case Seq(key: `Sec-WebSocket-Key`) => key.isValid
+          case _                             => false
+        }
+      case _ => false
+    })
+
   /**
    * Default [[RejectionHandler]] instance.
    */
@@ -251,8 +275,12 @@ object RejectionHandler {
       }
       .handle {
         case UnsatisfiableRangeRejection(unsatisfiableRanges, actualEntityLength) =>
+          // An unsatisfied byte Content-Range requires the complete length of the selected representation.
+          val contentRangeHeaders =
+            if (actualEntityLength >= 0) List(`Content-Range`(ContentRange.Unsatisfiable(actualEntityLength)))
+            else Nil
           rejectRequestEntityAndComplete((RangeNotSatisfiable,
-            List(`Content-Range`(ContentRange.Unsatisfiable(actualEntityLength))),
+            contentRangeHeaders,
             unsatisfiableRanges.mkString("None of the following requested Ranges were satisfiable:\n", "\n", "")))
       }
       .handleAll[AuthenticationFailedRejection] { rejections =>
@@ -292,12 +320,30 @@ object RejectionHandler {
           s"The request's Content-Type$unsupported is not supported.$expected"))
       }
       .handleAll[UnsupportedRequestEncodingRejection] { rejections =>
-        val supported = rejections.map(_.supported.value).mkString(" or ")
-        rejectRequestEntityAndComplete((BadRequest,
-          "The request's Content-Encoding is not supported. Expected:\n" + supported))
+        val supported = rejections.map(_.supported)
+        // RFC 9110, Section 12.5.3: advertise only the codings reported by the surviving rejections.
+        // A literal "*" is not representable here: in Accept-Encoding it means any other coding.
+        val advertised = supported.filterNot(_.value == "*").distinctBy(_.value.map { c =>
+          if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c
+        }).map(encoding => HttpEncodingRange(encoding))
+        val headers =
+          if (advertised.isEmpty) Nil
+          else {
+            // Unencoded request content would otherwise be implicitly accepted.
+            val ranges =
+              if (advertised.exists(_.matches(HttpEncodings.identity))) advertised
+              else advertised :+ HttpEncodings.identity.withQValue(0f)
+            List(`Accept-Encoding`(ranges))
+          }
+        rejectRequestEntityAndComplete((UnsupportedMediaType, headers,
+          "The request's Content-Encoding is not supported. Expected:\n" + supported.map(_.value).mkString(" or ")))
       }
       .handle { case ExpectedWebSocketRequestRejection =>
-        rejectRequestEntityAndComplete((BadRequest, "Expected WebSocket Upgrade request"))
+        extractRequest { request =>
+          // RFC 6455 sections 4.2.2 and 4.4: advertise supported versions for an unsupported offer.
+          val headers = if (shouldAdvertiseWebSocketVersion(request)) List(Handshake.SecWebSocketVersionHeader) else Nil
+          rejectRequestEntityAndComplete((BadRequest, headers, "Expected WebSocket Upgrade request"))
+        }
       }
       .handleAll[UnsupportedWebSocketSubprotocolRejection] { rejections =>
         val supported = rejections.map(_.supportedProtocol)

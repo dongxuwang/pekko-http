@@ -32,10 +32,10 @@ trait CacheConditionDirectives {
 
   /**
    * Wraps its inner route with support for Conditional Requests as defined
-   * by http://tools.ietf.org/html/rfc7232
+   * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * In particular the algorithm defined by http://tools.ietf.org/html/rfc7232#section-6
-   * is implemented by this directive.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -47,10 +47,10 @@ trait CacheConditionDirectives {
 
   /**
    * Wraps its inner route with support for Conditional Requests as defined
-   * by http://tools.ietf.org/html/rfc7232
+   * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * In particular the algorithm defined by http://tools.ietf.org/html/rfc7232#section-6
-   * is implemented by this directive.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -62,10 +62,10 @@ trait CacheConditionDirectives {
 
   /**
    * Wraps its inner route with support for Conditional Requests as defined
-   * by http://tools.ietf.org/html/rfc7232
+   * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * In particular the algorithm defined by http://tools.ietf.org/html/rfc7232#section-6
-   * is implemented by this directive.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -77,10 +77,10 @@ trait CacheConditionDirectives {
 
   /**
    * Wraps its inner route with support for Conditional Requests as defined
-   * by http://tools.ietf.org/html/rfc7232
+   * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * In particular the algorithm defined by http://tools.ietf.org/html/rfc7232#section-6
-   * is implemented by this directive.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -124,6 +124,13 @@ trait CacheConditionDirectives {
               if (!matchesRange(eTag.get, inm, weakComparison = true)) step5()
               else if (isGetOrHead) complete304()
               else complete412()
+            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
+              // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
+              step5()
+            case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
+              // The wildcard matches any current representation, which the modification date shows to exist,
+              // and If-None-Match takes precedence over If-Modified-Since.
+              if (isGetOrHead) complete304() else complete412()
             case _ => step4()
           }
         def step4(): Route =
@@ -138,8 +145,10 @@ trait CacheConditionDirectives {
             header[`If-Range`] match {
               case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
                 innerRouteWithRangeHeaderFilteredOut
-              case Some(`If-Range`(Right(ims))) if lastModified.isDefined && !unmodified(ims) =>
-                innerRouteWithRangeHeaderFilteredOut
+              case Some(`If-Range`(Right(date))) if lastModified.isDefined =>
+                // RFC 9110 section 13.1.5 requires exact equality, unlike If-Unmodified-Since.
+                if (lastModified.contains(date) && date.clicks < System.currentTimeMillis()) step6()
+                else innerRouteWithRangeHeaderFilteredOut
               case _ => step6()
             }
           else step6()

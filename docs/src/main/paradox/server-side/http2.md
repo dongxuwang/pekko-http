@@ -27,6 +27,13 @@ This lets a client start sending the body even when the server is configured to 
 entity before dispatching the request. Unlike HTTP/1.1, the application can send its final response
 without reading the entity and the client may already have received the interim response.
 
+## Representation length in HEAD responses
+
+A `HEAD` response has no body. Its `Content-Length`, when present, describes the representation that a `GET`
+would return ([RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)).
+As with HTTP/1.1, Pekko HTTP omits a synthesized zero `Content-Length` for `HEAD`, even if the empty entity has a
+content type. A positive representation length is still sent when the response status permits it.
+
 ## Use `newServerAt(...).bind()` and HTTPS
 
 HTTP/2 is primarily used over a secure HTTPS connection which takes care of protocol negotiation and falling back to HTTP/1.1 over TLS when the client does not support HTTP/2.
@@ -55,7 +62,8 @@ clients use HTTP/2 over TLS.
 
 Apache Pekko HTTP supports starting a cleartext HTTP/2 connection with
 [Prior Knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3). For compatibility with older clients, it
-also supports the HTTP/1.1 Upgrade mechanism from the obsolete RFC 7540 specification.
+also supports the legacy HTTP/1.1 `h2c` Upgrade mechanism defined in the obsolete
+[RFC 7540, Section 3.2](https://www.rfc-editor.org/rfc/rfc7540.html#section-3.2).
 
 Both approaches are supported transparently on the same port and are automatically enabled when HTTP/2 is enabled:
 
@@ -91,6 +99,9 @@ The downside of this approach is the client must know beforehand that the
 server supports HTTP/2.
 For this reason the approach is known as HTTP/2 with
 [Prior Knowledge](https://www.rfc-editor.org/rfc/rfc9113.html#section-3.3).
+
+For the optional response compression policy, see
+@ref[HPACK dynamic table insertion](../client-side/http2.md#hpack-dynamic-table-insertion).
 
 ## Flow-control window updates
 
@@ -141,10 +152,12 @@ all closed at the same time.
 
 ## Trailing headers
 
-Like in the [HTTP/1.1 'Chunked' transfer encoding](https://datatracker.ietf.org/doc/html/rfc7230#section-4.1.2),
-HTTP/2 supports a [trailer part](https://httpwg.org/specs/rfc7540.html#rfc.section.8.1) containing headers
-after the body. Apache Pekko HTTP currently doesn't expose the trailing headers of the request. For the response, you
-can either model the trailing headers as the @scala[@scaladoc[HttpEntity.LastChunk](org.apache.pekko.http.scaladsl.model.HttpEntity.LastChunk)]@java[last chunk]
+Like [HTTP/1.1 chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.2),
+[HTTP/2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1) can carry trailing fields after the message content.
+HTTP/2 sends trailers in a separate field block, not with `Transfer-Encoding: chunked`.
+
+Apache Pekko HTTP currently doesn't expose the trailing headers of the request. For the response, you can either
+model the trailing headers as the @scala[@scaladoc[HttpEntity.LastChunk](org.apache.pekko.http.scaladsl.model.HttpEntity.LastChunk)]@java[last chunk]
 of a @scala[@scaladoc[HttpEntity.Chunked](org.apache.pekko.http.scaladsl.model.HttpEntity.Chunked)]@java[chunked] response entity, or use the
 @apidoc[trailer](AttributeKeys$) attribute:
 
@@ -153,6 +166,10 @@ Scala
 
 Java
 :   @@snip[Http2Test.java](/docs/src/test/java/docs/http/javadsl/Http2Test.java) { #trailingHeaders }
+
+For a response that permits content, the attribute also works with an empty entity: the server sends the
+trailers directly after the initial headers, without a DATA frame. Responses to HEAD requests still end
+with their initial headers.
 
 Pekko HTTP renders outgoing HTTP/2 trailer field names in lowercase, as required by
 [RFC 9113, Section 8.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2). Field values are unchanged.

@@ -27,6 +27,7 @@ import pekko.event.NoLogging
 import pekko.stream.ClosedShape
 import pekko.stream.TLSProtocol._
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.stream.scaladsl._
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model.HttpMethods._
@@ -64,6 +65,126 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "preserves a relative Location in a 201 Created response" in new TestSetup {
+        val target = Uri("http://example.com/reports/")
+        requestsSub.sendNext(HttpRequest(POST, target.toRelative))
+        expectWireData(
+          """POST /reports/ HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Length: 0
+            |
+            |""")
+
+        sendWireData(
+          """HTTP/1.1 201 Created
+            |Location: 42
+            |Content-Type: text/plain
+            |Content-Length: 12
+            |
+            |Report ready""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.Created
+        val location = response.header[Location].getOrElse(fail("Expected a modeled Location header"))
+        location.uri.isRelative shouldBe true
+        location.uri.toString shouldBe "42"
+        location.uri.resolvedAgainst(target).toString shouldBe "http://example.com/reports/42"
+        val entity = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("Report ready")
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        netInSub.sendComplete()
+        responses.expectComplete()
+      }
+
+      "preserves a path-relative Location in a 301 before the next application request" in new TestSetup {
+        requestsSub.sendNext(HttpRequest(uri = Uri("/guide/old")))
+        expectWireData(
+          """GET /guide/old HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |
+            |""")
+
+        sendWireData(
+          """HTTP/1.1 301 Moved Permanently
+            |Location: current
+            |Content-Length: 0
+            |
+            |""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.MovedPermanently
+        val location = response.header[Location].getOrElse(fail("Expected a modeled Location header"))
+        location.uri.isRelative shouldBe true
+        location.uri.toString shouldBe "current"
+
+        requestsSub.sendNext(HttpRequest(uri = Uri("/health")))
+        expectWireData(
+          """GET /health HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |
+            |""")
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Content-Length: 5
+            |
+            |ready""")
+
+        val nextResponse = expectResponse()
+        nextResponse.status shouldBe StatusCodes.OK
+        val entity = nextResponse.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("ready")
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+
+      "preserves a path-relative Location and body in a 308 response to a POST" in new TestSetup {
+        requestsSub.sendNext(HttpRequest(POST, Uri("/reports/source")))
+        expectWireData(
+          """POST /reports/source HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Length: 0
+            |
+            |""")
+
+        sendWireData(
+          """HTTP/1.1 308 Permanent Redirect
+            |Location: published
+            |Content-Type: text/plain
+            |Content-Length: 5
+            |
+            |moved""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.PermanentRedirect
+        val location = response.header[Location].getOrElse(fail("Expected a modeled Location header"))
+        location.uri.isRelative shouldBe true
+        location.uri.toString shouldBe "published"
+        val entity = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("moved")
+
+        sendStandardRequest()
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Content-Length: 0
+            |
+            |""")
+        expectResponse().status shouldBe StatusCodes.OK
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+
       "has a request with default entity" in new TestSetup {
         val probe = TestPublisher.manualProbe[ByteString]()
         requestsSub.sendNext(HttpRequest(PUT,
@@ -93,6 +214,41 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
             |""")
 
         expectResponse() shouldEqual HttpResponse()
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        netInSub.sendComplete()
+        responses.expectComplete()
+      }
+
+      "preserves a relative Content-Location in a 200 POST response" in new TestSetup {
+        val target = Uri("http://example.com/orders/")
+        requestsSub.sendNext(HttpRequest(POST, target.toRelative))
+        expectWireData(
+          """POST /orders/ HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Length: 0
+            |
+            |""")
+
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Content-Location: receipts/42
+            |Content-Type: text/plain
+            |Content-Length: 10
+            |
+            |Receipt 42""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.OK
+        val receipt = response.header[`Content-Location`].getOrElse(fail("Expected a modeled Content-Location header"))
+        receipt.uri.isRelative shouldBe true
+        receipt.uri.toString shouldBe "receipts/42"
+        receipt.uri.resolvedAgainst(target).toString shouldBe "http://example.com/orders/receipts/42"
+        response.header("location") shouldBe None
+        val entity = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("Receipt 42")
 
         requestsSub.sendComplete()
         netOut.expectComplete()
@@ -268,6 +424,40 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       }
     }
 
+    "complete an HTTP/1.1 fixed-length body when the peer closes after its final segment" in
+    StreamTestKit.assertAllStagesStopped(new TestSetup {
+      val first = ByteString("first body segment")
+      val last = ByteString("last body segment")
+
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Content-Type: application/octet-stream
+          |Content-Length: 35
+          |
+          |""")
+      val received = expectResponse()
+      received.status shouldBe StatusCodes.OK
+      received.protocol shouldBe HttpProtocols.`HTTP/1.1`
+      received.entity shouldBe a[HttpEntity.Default]
+      received.entity.contentLengthOption shouldBe Some(35L)
+
+      val body = TestSubscriber.probe[ByteString]()
+      received.entity.dataBytes.runWith(Sink.fromSubscriber(body))
+      body.request(3)
+      sendWireData(first)
+      body.expectNext(first)
+
+      // The peer completes its transport input only after sending all the declared bytes.
+      sendWireData(last)
+      closeNetworkInput()
+
+      body.expectNext(last).expectComplete()
+      responses.expectComplete()
+      netOut.expectComplete()
+      requestsSub.expectCancellation()
+    })
+
     "close the connection if response entity stream has been cancelled" in new TestSetup {
       // two requests are sent in order to make sure that connection
       // isn't immediately closed after the first one by the server
@@ -433,6 +623,48 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         netInSub.sendComplete()
         responses.expectComplete()
       }
+    }
+
+    "reuse a connection after a chunked response with a declared trailer" in new TestSetup {
+      val timeout = 3.seconds.dilated
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Transfer-Encoding: chunked
+          |Trailer: X-Report-State
+          |
+          |6
+          |report
+          |0
+          |X-Report-State: complete
+          |
+          |""")
+
+      val first = expectResponse()
+      first.status shouldEqual StatusCodes.OK
+      first.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      first.header[headers.Trailer] shouldEqual Some(headers.Trailer(Seq("X-Report-State")))
+      first.headers.exists(_.is("x-report-state")) shouldBe false
+      inside(first.entity) {
+        case Chunked(_, chunks) =>
+          chunks.runWith(Sink.seq).awaitResult(timeout) shouldEqual Seq(
+            Chunk("report"),
+            LastChunk(trailer = List(RawHeader("X-Report-State", "complete"))))
+      }
+
+      // The first response stream, including its trailer, has completed before this GET is sent.
+      sendStandardRequest()
+      sendWireData("HTTP/1.1 200 OK\nContent-Length: 4\n\nnext")
+
+      val second = expectResponse()
+      second.status shouldEqual StatusCodes.OK
+      val body = second.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      body shouldEqual ByteString("next")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
     }
 
     "process the illegal response header value properly".which {
@@ -1086,30 +1318,138 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
-    "receive Content-Length for HEAD requests" in new TestSetup {
-      requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD))
+    "keep the final Link after multiple HTTP/1.1 Early Hints" in new TestSetup {
+      val timeout = 3.seconds.dilated
+      sendStandardRequest()
+      sendWireData("HTTP/1.1 103 Early Hints\nLink: </preview.css>; rel=preload\n\n")
+      sendWireData("HTTP/1.1 103 Early Hints\nLink: </preview.js>; rel=preload\n\n")
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Content-Length: 7
+          |Link: </theme.css>; rel=preload
+          |
+          |welcome""")
+
+      val response = expectResponse()
+      response.status shouldEqual StatusCodes.OK
+      response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      response.headers.filter(_.is("link")).map(_.value) shouldEqual List("</theme.css>; rel=preload")
+      val body = response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      body shouldEqual ByteString("welcome")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
+    "keep final HTTP/1.1 responses associated after 103 Early Hints" in new TestSetup {
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 103 Early Hints
+          |Link: </site.css>; rel=preload; as=style
+          |
+          |HTTP/1.1 200 OK
+          |Content-Length: 5
+          |
+          |hello""")
+
+      val getResponse = expectResponse()
+      getResponse.status shouldEqual StatusCodes.OK
+      getResponse.headers.exists(_.is("link")) shouldBe false
+      getResponse.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data.utf8String shouldEqual "hello"
+
+      requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD, uri = "/metadata"))
       expectWireData(
-        """HEAD / HTTP/1.1
+        """HEAD /metadata HTTP/1.1
           |Host: example.com
           |User-Agent: pekko-http/test
           |
           |""")
       sendWireData(
         """HTTP/1.1 200 OK
-          |Content-Length: 6
+          |Content-Length: 9
           |
           |""")
 
-      val HttpResponse(StatusCodes.OK, _, HttpEntity.Default(_, contentLength, data), _) = expectResponse()
-      contentLength shouldEqual 6
-
-      val chunks = data.runWith(Sink.seq).awaitResult(3.seconds.dilated)
-      chunks.length shouldEqual 0
+      val headResponse = expectResponse()
+      headResponse.status shouldEqual StatusCodes.OK
+      headResponse.entity.contentLengthOption shouldEqual Some(9L)
+      headResponse.entity.dataBytes.runWith(Sink.seq).awaitResult(3.seconds.dilated) shouldBe empty
 
       requestsSub.sendComplete()
       netOut.expectComplete()
-      netInSub.sendComplete()
+      closeNetworkInput()
       responses.expectComplete()
+    }
+
+    "reuse a connection after a HEAD response with chunked transfer metadata" in new TestSetup {
+      val timeout = 3.seconds.dilated
+      requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD, uri = "/report"))
+      expectWireData(
+        """HEAD /report HTTP/1.1
+          |Host: example.com
+          |User-Agent: pekko-http/test
+          |
+          |""")
+      sendWireData("HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n")
+
+      val headResponse = expectResponse()
+      headResponse.status shouldEqual StatusCodes.OK
+      headResponse.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      val headBody = headResponse.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      headBody shouldEqual ByteString.empty
+
+      sendStandardRequest()
+      sendWireData("HTTP/1.1 200 OK\nContent-Length: 5\n\nready")
+
+      val getResponse = expectResponse()
+      getResponse.status shouldEqual StatusCodes.OK
+      getResponse.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      val getBody = getResponse.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      getBody shouldEqual ByteString("ready")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
+    List(
+      ("without Content-Length", Option.empty[Long]),
+      ("with zero Content-Length", Some(0L)),
+      ("with positive Content-Length", Some(6L))).foreach {
+      case (description, declaredLength) =>
+        s"receive an HTTP/1.1 HEAD 200 response $description" in new TestSetup {
+          requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD))
+          expectWireData(
+            """HEAD / HTTP/1.1
+              |Host: example.com
+              |User-Agent: pekko-http/test
+              |
+              |""")
+
+          val header = declaredLength.fold("")(length => s"Content-Length: $length\r\n")
+          sendWireData(ByteString(s"HTTP/1.1 200 OK\r\n$header\r\n"))
+
+          val response = expectResponse()
+          response.status shouldEqual StatusCodes.OK
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.entity.contentLengthOption shouldEqual Some(declaredLength.getOrElse(0L))
+          val chunks = response.entity.dataBytes.runWith(Sink.seq).awaitResult(3.seconds.dilated)
+          if (declaredLength.exists(_ > 0L)) {
+            response.entity shouldBe a[HttpEntity.Default]
+            chunks shouldBe empty
+          } else {
+            response.entity shouldEqual HttpEntity.Empty
+            chunks.forall(_.isEmpty) shouldBe true
+          }
+
+          requestsSub.sendComplete()
+          netOut.expectComplete()
+          netInSub.sendComplete()
+          responses.expectComplete()
+        }
     }
   }
 

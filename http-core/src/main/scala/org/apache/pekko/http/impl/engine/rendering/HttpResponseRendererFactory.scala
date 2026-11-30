@@ -22,7 +22,7 @@ import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import RenderSupport._
 import ResponseRenderingContext.CloseRequested
-import pekko.http.impl.engine.server.UpgradeToOtherProtocolResponseHeader
+import pekko.http.impl.engine.server.{ ProtocolSwitchResponseHeader, WebSocketUpgradeResponseHeader }
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model.HttpProtocols._
 import pekko.http.scaladsl.model._
@@ -149,6 +149,12 @@ private[http] class HttpResponseRendererFactory(
           import ctx.response._
           val noEntity = entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD
 
+          // RFC 9112 section 6.1 prohibits transfer coding on 204 responses, even for HEAD.
+          // Keep this change to bodyless 204s. Simply removing the header from a custom status
+          // that allows content would leave its body framing inconsistent. Other statuses,
+          // including informational responses, are not changed by this check.
+          val omitTransferEncoding = noEntity && status.intValue == StatusCodes.NoContent.intValue
+
           def renderStatusLine(): Unit =
             protocol match {
               case `HTTP/1.1` => if (status eq StatusCodes.OK) r ~~ DefaultStatusLineBytes
@@ -159,8 +165,16 @@ private[http] class HttpResponseRendererFactory(
 
           def render(h: HttpHeader) = r ~~ h
 
+          def isNonEmptyUpgradeAdvertisement(header: HttpHeader): Boolean =
+            header match {
+              case x: Upgrade   => x.protocols.nonEmpty
+              case x: RawHeader => x.is("upgrade") && x.value.nonEmpty
+              case _            => false
+            }
+
           def mustRenderTransferEncodingChunkedHeader =
-            entity.isChunked && (!entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD) &&
+            !omitTransferEncoding && entity.isChunked &&
+            (!entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD) &&
             (ctx.requestProtocol == `HTTP/1.1`)
 
           def renderHeaders(headers: Seq[HttpHeader], alwaysClose: Boolean = false): Unit = {
@@ -168,6 +182,8 @@ private[http] class HttpResponseRendererFactory(
             var serverSeen: Boolean = false
             var transferEncodingSeen: Boolean = false
             var dateSeen: Boolean = false
+            var lastModified: DateTime = null
+            var upgradeAdvertisementRendered: Boolean = false
 
             val it = headers.iterator
             while (it.hasNext)
@@ -180,6 +196,10 @@ private[http] class HttpResponseRendererFactory(
                   render(x)
                   dateSeen = true
 
+                case x: `Last-Modified` =>
+                  render(x)
+                  if (lastModified eq null) lastModified = x.date
+
                 case x: `Content-Length` =>
                   suppressionWarning(log, x,
                     "explicit `Content-Length` header is not allowed. Use the appropriate HttpEntity subtype.")
@@ -187,6 +207,9 @@ private[http] class HttpResponseRendererFactory(
                 case x: `Content-Type` =>
                   suppressionWarning(log, x,
                     "explicit `Content-Type` header is not allowed. Set `HttpResponse.entity.contentType` instead.")
+
+                case x: `Transfer-Encoding` if omitTransferEncoding =>
+                  suppressionWarning(log, x, "`Transfer-Encoding` is not allowed on a 204 response.")
 
                 case x: `Transfer-Encoding` =>
                   x.withChunkedPeeled match {
@@ -209,21 +232,28 @@ private[http] class HttpResponseRendererFactory(
                     (x.is("date")) || (x.is("server")) || (x.is("connection")) =>
                   suppressionWarning(log, x, "illegal RawHeader")
 
+                case x
+                    if !upgradeAdvertisementRendered && isNonEmptyUpgradeAdvertisement(x) &&
+                    protocol == `HTTP/1.1` && ctx.requestProtocol == `HTTP/1.1` &&
+                    status.intValue != StatusCodes.SwitchingProtocols.intValue =>
+                  upgradeAdvertisementRendered = r.renderHeaderAndCheckWritten(x)
+
                 case x =>
                   if (x.renderInResponses) render(x)
                   else log.warning("HTTP header '{}' is not allowed in responses", x)
               }
 
             if (!serverSeen) renderDefaultServerHeader(r)
-            if (!dateSeen) r ~~ dateHeaderRendering.renderHeaderBytes()
+            if (!dateSeen) r ~~
+            DateHeaderRendering.forLastModified(dateHeaderRendering, lastModified).renderHeaderBytes()
 
             // Do we close the connection after this response?
             closeIf {
               // if we are prohibited to keep-alive by the spec
               alwaysClose ||
-              // if the controller asked for closing (error, early response, etc. overrides anything
+              // an explicit client close or a forced close from the controller cannot be overridden
               ctx.closeRequested.wasForced ||
-              // if the client wants to close and the response doesn't override
+              // an implicit HTTP/1.0 close can still be overridden
               (ctx.closeRequested.shouldClose && ((connHeader eq null) || !connHeader.hasKeepAlive)) ||
               // if the application wants to close explicitly
               (protocol match {
@@ -236,15 +266,21 @@ private[http] class HttpResponseRendererFactory(
 
             // Do we render an explicit Connection header?
             val renderConnectionHeader =
-              protocol == `HTTP/1.0` && !close || protocol == `HTTP/1.1` && close || // if we don't follow the default behavior
-              close != ctx.closeRequested.shouldClose || // if we override the client's closing request
+              protocol == `HTTP/1.0` &&
+              (!close || ctx.closeRequested == CloseRequested.RequestExplicitlyAskedForClosing) ||
+              protocol == `HTTP/1.1` && close ||
+              close != ctx.closeRequested.shouldClose || // if we override an implicit HTTP/1.0 close
               protocol != ctx.requestProtocol // if we reply with a mismatching protocol (let's be very explicit in this case)
 
-            if (renderConnectionHeader)
-              r ~~ Connection ~~ (if (close) CloseBytes else KeepAliveBytes) ~~ CrLf
-            else if (connHeader != null && connHeader.hasUpgrade) {
+            if (renderConnectionHeader) {
+              r ~~ Connection ~~ (if (close) CloseBytes else KeepAliveBytes)
+              // RFC 9110 section 7.8 requires the upgrade option alongside a sent Upgrade field.
+              if (close && upgradeAdvertisementRendered && (connHeader ne null) && connHeader.hasUpgrade)
+                r ~~ ", upgrade"
+              r ~~ CrLf
+            } else if (connHeader != null && connHeader.hasUpgrade) {
               r ~~ connHeader
-              HttpHeader.fastFind(classOf[UpgradeToOtherProtocolResponseHeader], headers) match {
+              HttpHeader.fastFind(classOf[ProtocolSwitchResponseHeader], headers) match {
                 case OptionVal.Some(header) => closeMode = SwitchToOtherProtocol(header.handlerFor(ctx.response))
                 case _                      => // nothing to do here...
               }
@@ -260,7 +296,9 @@ private[http] class HttpResponseRendererFactory(
           // (see HttpResponseParser).
           def renderContentLengthHeader(contentLength: Long) =
             if (ctx.requestMethod.contentLengthAllowed(status) &&
-              (contentLength > 0 || ctx.requestMethod != HttpMethods.HEAD))
+              (contentLength > 0 || ctx.requestMethod != HttpMethods.HEAD) &&
+              // RFC 9110 section 8.6 forbids this field on an empty 204 even when the method allows it.
+              !(noEntity && status.intValue == StatusCodes.NoContent.intValue))
               r ~~ ContentLengthBytes ~~ contentLength ~~ CrLf
             else r
 
@@ -277,7 +315,14 @@ private[http] class HttpResponseRendererFactory(
           @tailrec def completeResponseRendering(entity: ResponseEntity): StrictOrStreamed =
             entity match {
               case HttpEntity.Strict(_, data) =>
-                renderHeaders(headers)
+                val headersToRender =
+                  if (status.intValue == StatusCodes.SwitchingProtocols.intValue)
+                    HttpHeader.fastFind(classOf[WebSocketUpgradeResponseHeader], headers) match {
+                      case OptionVal.Some(webSocket) => webSocket.headersWithGeneratedAccept(headers)
+                      case _                         => headers
+                    }
+                  else headers
+                renderHeaders(headersToRender)
                 renderEntityContentType(r, entity)
                 renderContentLengthHeader(data.length) ~~ CrLf
 
@@ -362,6 +407,10 @@ private[http] object ResponseRenderingContext {
     case object RequestAskedForClosing extends CloseRequested {
       override def shouldClose: Boolean = true
       override def wasForced: Boolean = false
+    }
+    case object RequestExplicitlyAskedForClosing extends CloseRequested {
+      override def shouldClose: Boolean = true
+      override def wasForced: Boolean = true
     }
     case object ForceClose extends CloseRequested {
       override def shouldClose: Boolean = true

@@ -19,16 +19,34 @@ the lifetime of the connection. Therefore a WebSocket connection is modelled as 
 a @apidoc[Sink[Message, Mat]] to.
 
 @@@ note
-Client-side WebSocket compression is not currently implemented. Apache Pekko HTTP can negotiate
-`permessage-deflate` compression for server-side WebSocket connections when a client requests it.
-The client rejects responses that select a WebSocket extension it did not offer. An extension offered through
-`WebSocketRequest.extraHeaders` is accepted when the server selects it, but the client does not implement it:
-frames are passed through unchanged, so only extensions that don't change the framing can work this way.
+Client-side [RFC 7692](https://www.rfc-editor.org/rfc/rfc7692.html) `permessage-deflate` is off by
+default. Set `pekko.http.client.websocket.compression.enabled = on` to offer it from Scala or Java
+clients, or use `WebSocketSettings.withClientCompressionEnabled(true)` and pass the settings to
+`ClientConnectionSettings.withWebsocketSettings`. If the peer declines, messages are sent uncompressed. The client accepts the negotiated
+context-takeover parameters and can receive valid server streams that use a smaller window. It does
+not offer a reduced client window, which the JDK compressor cannot configure. Managed client compression
+limits each decompressed incoming message to 256 KiB by default; change this with
+`pekko.http.client.websocket.compression.max-allocation` (0 disables the limit). Set
+`pekko.http.client.websocket.compression.permessage-deflate.compression-level` (0-9, default 6) to
+adjust compression of outgoing messages. In Scala or Java, call
+`WebSocketSettings.withClientCompressionSettings(maxAllocation, compressionLevel)` to set both values in code.
+Read them back with Scala `clientCompressionMaxAllocation` / `clientCompressionLevel` or Java
+`getClientCompressionMaxAllocation()` / `getClientCompressionLevel()`. Pass the updated WebSocket settings
+to the existing `ClientConnectionSettings.withWebsocketSettings` method to apply them to a client. This does
+not turn on managed compression or change any server setting.
+
+If `WebSocketRequest.extraHeaders` already offers `permessage-deflate`, Pekko HTTP leaves that offer
+unchanged and does not manage compression for that request. This preserves the existing behavior of
+caller-supplied extension headers. Omit the manual offer to use built-in compression. The client
+rejects a response that selects an extension it did not offer.
+
+Avoid enabling compression for connections that combine confidential and untrusted data.
 @@@
 
-A WebSocket request starts with a regular HTTP request which contains an `Upgrade` header (and possibly
-other regular HTTP request properties), so in addition to the flow of messages there also is an initial response
-from the server, this is modelled with @apidoc[WebSocketUpgradeResponse].
+The client starts with an [HTTP/1.1 opening handshake](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1)
+containing an `Upgrade` header. The initial response from the server is modeled by @apidoc[WebSocketUpgradeResponse].
+The `ws` and `wss` URI syntax is defined in [RFC 6455 section 3](https://www.rfc-editor.org/rfc/rfc6455.html#section-3).
+[RFC 8307](https://www.rfc-editor.org/rfc/rfc8307.html#section-1) extends the well-known URI convention to these schemes.
 
 The client API performs the opening handshake when the WebSocket stream is materialized and connects
 the message stream once the upgrade succeeds.
@@ -50,6 +68,17 @@ Use @scala[`WebSocketRequest.extraHeaders`]@java[`WebSocketRequest.addHeader`] t
 `Authorization` or `Origin`. Pekko HTTP generates `Sec-WebSocket-Key` and `Sec-WebSocket-Version` for the opening
 handshake; caller-supplied headers with either of these names are not sent, regardless of name casing.
 
+Use @scala[`WebSocketRequest.subprotocol`]@java[`WebSocketRequest.requestSubprotocol`] to require the server to
+select one of the explicitly requested subprotocols. Additional `Sec-WebSocket-Protocol` fields that can be
+rendered in requests are still sent, but a choice offered only in those fields does not satisfy the requirement.
+
+To offer optional alternatives, leave the explicit requirement unset and put all choices in additional
+`Sec-WebSocket-Protocol` request fields. Use valid comma-separated lists of subprotocol names for raw header
+values (see [RFC 6455 section 4.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1)). Pekko HTTP counts
+only offers from fields that are sent and parse as valid lists. The server can select one of those case-sensitive
+offers or select none. If the client rejects the server's subprotocol choice, the error lists the recognized
+offers, not the raw request header values.
+
 ## Opening handshake timeout
 
 Set `pekko.http.client.websocket.opening-timeout` to bound how long the client waits for a complete upgrade
@@ -60,16 +89,18 @@ the WebSocket stream fail with a `java.util.concurrent.TimeoutException`. If the
 deadline but cannot accept it as a WebSocket upgrade, the status and parsed headers are still available through the
 upgrade result's @scala[`response`]@java[`response()`].
 
+If the opening handshake is cancelled or its stream stops before completion, the upgrade result fails even
+when the timeout is disabled.
+
 The deadline may overlap transport setup, but does not replace the TCP connection or TLS timeouts. It stops
 on a successful upgrade and is independent of idle timeouts and the WebSocket close handshake. It can also be
 configured through `ClientConnectionSettings` and `WebSocketSettings.withOpeningTimeout`.
 
 ## Message
 
-Messages sent and received over a WebSocket can be either @apidoc[TextMessage] s or @apidoc[BinaryMessage] s and each
-of those has two subtypes `Strict` (all data in one chunk) or `Streamed`. In typical applications messages will be `Strict` as
-WebSockets are usually deployed to communicate using small messages not stream data, the protocol does however
-allow this (by not marking the first fragment as final, as described in [RFC 6455 section 5.2](https://tools.ietf.org/html/rfc6455#section-5.2)).
+Messages sent and received over a WebSocket can be either @apidoc[TextMessage] s or @apidoc[BinaryMessage] s. Each can
+be `Strict` (all data is already available) or `Streamed`. These types describe how the application accesses the payload.
+On the wire, a message can span multiple frames as described in [RFC 6455 section 5.4](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.4).
 
 The strict text is available from @scala[`TextMessage.Strict`]@java[`TextMessage.getStrictText`] and strict binary data from
 @scala[`BinaryMessage.Strict`]@java[`BinaryMessage.getStrictData`].
@@ -185,7 +216,7 @@ it is possible to configure the client-side to perform automatic keep-alive usin
 This is supported in a transparent way via configuration by setting the: 
 `pekko.http.client.websocket.periodic-keep-alive-max-idle = 1 second` to a specified max idle timeout. The keep-alive triggers
 when no other messages are in-flight during the such configured period. Apache Pekko HTTP will then automatically send
-a [`Ping` frame](https://tools.ietf.org/html/rfc6455#section-5.5.2) for each of such idle intervals.
+a [`Ping` frame](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.2) for each of such idle intervals.
 
 By default, the automatic keep-alive feature is disabled.
 
@@ -204,10 +235,9 @@ Java
 ### Uni-directional Pong keep-alive
 
 
-A Ping response will always be replied to by the client-side with an appropriate `Pong` reply, carrying the same payload.
-It is also possible to configure the keep-alive mechanism to send `Pong` frames instead of `Ping` frames, 
-which enables an [uni-directional heartbeat](https://tools.ietf.org/html/rfc6455#section-5.5.3) mechanism (in which case 
-the client side will *not* reply to such heartbeat). You can configure this mode by setting: 
+While the connection is open, Pekko HTTP replies to a `Ping` with a `Pong` carrying the same payload.
+The keep-alive mechanism can instead send [unsolicited `Pong` frames](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.3)
+as a one-way heartbeat. The receiving peer is not expected to reply. Configure this mode by setting:
 `pekko.http.client.websocket.periodic-keep-alive-mode = pong`.
 
 ## Idle timeouts

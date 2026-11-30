@@ -25,10 +25,14 @@ import pekko.event.NoLogging
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.model.ws.Message
+import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.impl.util._
 import pekko.util.ByteString
 import pekko.stream.scaladsl._
 import pekko.http.impl.engine.rendering.ResponseRenderingContext.CloseRequested
+import pekko.http.impl.engine.server.UpgradeToOtherProtocolResponseHeader
+import pekko.http.impl.engine.ws.Handshake
 import pekko.http.impl.util.Rendering.CrLf
 import pekko.testkit._
 import org.scalatest.freespec.AnyFreeSpec
@@ -104,6 +108,70 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "preserve an application-selected WebSocket subprotocol on upgrade" in new TestSetup() {
+        val response = webSocketResponse.addHeader(`Sec-WebSocket-Protocol`(Seq("chat")))
+        renderUpgrade(response) shouldEqual
+        """HTTP/1.1 101 Switching Protocols
+          |Sec-WebSocket-Protocol: chat
+          |Upgrade: websocket
+          |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+          |Server: pekko-http/1.0.0
+          |Date: Thu, 25 Aug 2011 09:10:29 GMT
+          |Connection: upgrade
+          |
+          |""".stripMarginWithNewline("\r\n")
+      }
+
+      "preserve an ordinary application response header on WebSocket upgrade" in new TestSetup() {
+        val name = "X-Application-Label"
+        val value = "route-owned"
+        val rendered = renderUpgrade(webSocketResponse.addHeader(RawHeader(name, value)))
+        rendered should startWith("HTTP/1.1 101 Switching Protocols\r\n")
+
+        val applicationValues = rendered.linesIterator
+          .drop(1)
+          .filter(_.takeWhile(_ != ':').equalsIgnoreCase(name))
+          .map(_.drop(name.length + 1).trim)
+          .toList
+        applicationValues shouldEqual List(value)
+      }
+
+      "render the generated WebSocket acceptance after response decoration" in new TestSetup() {
+        val response = webSocketResponse
+          .removeHeader("Sec-WebSocket-Accept")
+          .addHeader(`Sec-WebSocket-Protocol`(Seq("chat")))
+        renderUpgrade(response) shouldEqual
+        """HTTP/1.1 101 Switching Protocols
+          |Sec-WebSocket-Protocol: chat
+          |Upgrade: websocket
+          |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+          |Server: pekko-http/1.0.0
+          |Date: Thu, 25 Aug 2011 09:10:29 GMT
+          |Connection: upgrade
+          |
+          |""".stripMarginWithNewline("\r\n")
+      }
+
+      "render the generated WebSocket acceptance once when the application adds it again" in new TestSetup() {
+        val generatedResponse = webSocketResponse
+        val accept = generatedResponse.header[`Sec-WebSocket-Accept`].get
+        val decorated = generatedResponse.withHeaders(generatedResponse.headers :+ accept)
+        decorated.headers.count(_ == accept) shouldEqual 2
+        renderUpgrade(decorated) shouldEqual renderUpgrade(generatedResponse)
+      }
+
+      "switch a non-WebSocket upgrade without adding WebSocket acceptance" in new TestSetup() {
+        val response = HttpResponse(StatusCodes.SwitchingProtocols,
+          headers = List(
+            Connection("upgrade"),
+            Upgrade(Seq(UpgradeProtocol("h2c"))),
+            UpgradeToOtherProtocolResponseHeader(Flow[ByteString])))
+        val rendered = renderUpgrade(response)
+        rendered should include("Upgrade: h2c\r\n")
+        rendered should include("Connection: upgrade\r\n")
+        (rendered should not).include("Sec-WebSocket-Accept")
+      }
+
       "status 200 and no headers" in new TestSetup() {
         HttpResponse(200) should renderTo {
           """HTTP/1.1 200 OK
@@ -130,11 +198,36 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "a typed Accept-Encoding header in a successful response" in new TestSetup() {
+        val acceptEncoding = pekko.http.javadsl.model.headers.AcceptEncoding.create(HttpEncodings.gzip)
+        HttpResponse(200, List(acceptEncoding)) should renderTo {
+          """HTTP/1.1 200 OK
+            |Accept-Encoding: gzip
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Length: 0
+            |
+            |"""
+        }
+      }
+
       "a custom Date header" in new TestSetup() {
         HttpResponse(200, List(Date(DateTime(2011, 8, 26, 10, 11, 59)))) should renderTo {
           """HTTP/1.1 200 OK
             |Date: Fri, 26 Aug 2011 10:11:59 GMT
             |Server: pekko-http/1.0.0
+            |Content-Length: 0
+            |
+            |"""
+        }
+      }
+
+      "render an explicit typed Accept on a successful response" in new TestSetup(None) {
+        val preferred = pekko.http.javadsl.model.headers.Accept.create(MediaRange(MediaTypes.`application/json`))
+        HttpResponse(StatusCodes.OK, headers = List(preferred)) should renderTo {
+          """HTTP/1.1 200 OK
+            |Accept: application/json
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
             |Content-Length: 0
             |
             |"""
@@ -153,6 +246,31 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "omit modeled transfer coding from a 204 response" in new TestSetup() {
+        val transferCoding = `Transfer-Encoding`(TransferEncodings.gzip)
+        HttpResponse(StatusCodes.NoContent, List(transferCoding, Age(0))) should renderTo {
+          """HTTP/1.1 204 No Content
+            |Age: 0
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |"""
+        }
+      }
+
+      "keep a 204 response to HEAD with a known-empty chunked entity free of framing headers" in new TestSetup() {
+        val entity = HttpEntity.Chunked(ContentTypes.NoContentType, Source.empty)
+        entity.isKnownEmpty shouldBe true
+
+        ResponseRenderingContext(response = HttpResponse(StatusCodes.NoContent, entity = entity),
+          requestMethod = HttpMethods.HEAD) should
+        renderTo("""HTTP/1.1 204 No Content
+                   |Server: pekko-http/1.0.0
+                   |Date: Thu, 25 Aug 2011 09:10:29 GMT
+                   |
+                   |""", close = false)
+      }
+
       "status 205 and a few headers (adds content-length)" in new TestSetup() {
         HttpResponse(205, List(RawHeader("X-Fancy", "of course"), Age(0))) should renderTo {
           """HTTP/1.1 205 Reset Content
@@ -168,13 +286,20 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
       "status 304 and a few headers (does not add content-length)" in new TestSetup() {
         val cacheControl = `Cache-Control`(CacheDirectives.`max-age`(120))
-        HttpResponse(304, List(RawHeader("X-Fancy", "of course"), Age(0), ETag("document"), cacheControl)) should
-        renderTo {
+        val expires = Expires(DateTime(2011, 8, 25, 9, 12, 29))
+        val vary = RawHeader("Vary", "Accept-Encoding")
+        val location = `Content-Location`(Uri("variants/document"))
+        val headers =
+          List(RawHeader("X-Fancy", "of course"), Age(0), ETag("document"), vary, location, cacheControl, expires)
+        HttpResponse(304, headers) should renderTo {
           """HTTP/1.1 304 Not Modified
             |X-Fancy: of course
             |Age: 0
             |ETag: "document"
+            |Vary: Accept-Encoding
+            |Content-Location: variants/document
             |Cache-Control: max-age=120
+            |Expires: Thu, 25 Aug 2011 09:12:29 GMT
             |Server: pekko-http/1.0.0
             |Date: Thu, 25 Aug 2011 09:10:29 GMT
             |
@@ -207,6 +332,25 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
 
         override def currentTimeMillis() = initial + extraMillis
+      }
+
+      "omit Content-Length from a 204 response to a custom method" in new TestSetup() {
+        val method = HttpMethod.custom("BOLT")
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.OK), requestMethod = method) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Length: 0
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.NoContent), requestMethod = method) should renderTo(
+          """HTTP/1.1 204 No Content
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
       }
 
       "no Content-Length on CONNECT method" in new TestSetup() {
@@ -305,6 +449,23 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
     }
 
     "a response with a Strict body," - {
+      "status 201 with Location and Content-Location for the created representation" in new TestSetup(None) {
+        val resource = Uri("/reports/42")
+        val response = HttpResponse(
+          StatusCodes.Created,
+          headers = List(Location(resource), `Content-Location`(resource)),
+          entity = "Report ready")
+        ResponseRenderingContext(response, requestMethod = HttpMethods.POST) should renderTo(
+          """HTTP/1.1 201 Created
+            |Location: /reports/42
+            |Content-Location: /reports/42
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Type: text/plain; charset=UTF-8
+            |Content-Length: 12
+            |
+            |Report ready""", close = false)
+      }
+
       "status 400 and a few headers" in new TestSetup() {
         HttpResponse(400, List(Age(30), Connection("Keep-Alive")), "Small f*ck up overhere!") should renderTo {
           """HTTP/1.1 400 Bad Request
@@ -380,6 +541,35 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
           "HTTP message had declared Content-Length 5 but entity data stream amounts to more bytes")
       }
 
+    }
+    "a streamed response with bytes after an ordinary empty element" - {
+      val bytes = source(ByteString("abc"), ByteString.empty, ByteString("defg"))
+
+      "render all bytes and keep the connection open when the length is known" in new TestSetup() {
+        ResponseRenderingContext(
+          HttpResponse(200,
+            entity = Default(ContentTypes.`text/plain(UTF-8)`, 7, bytes))) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Type: text/plain; charset=UTF-8
+            |Content-Length: 7
+            |
+            |abcdefg""", close = false)
+      }
+
+      "render all bytes and request connection close when the entity is close-delimited" in new TestSetup() {
+        ResponseRenderingContext(
+          HttpResponse(200,
+            entity = CloseDelimited(ContentTypes.`text/plain(UTF-8)`, bytes))) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |abcdefg""", close = true)
+      }
     }
     "a response with a CloseDelimited body" - {
       "without data" in new TestSetup() {
@@ -740,6 +930,46 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       }
     }
 
+    "an ordinary closing 426 response with its Upgrade connection option" in new TestSetup() {
+      val advertised = Upgrade(Seq(UpgradeProtocol("example", Some("2")), UpgradeProtocol("example", Some("1"))))
+      ResponseRenderingContext(
+        response = HttpResponse(StatusCodes.UpgradeRequired,
+          headers = List(advertised, Connection("UpGrAdE")),
+          entity = HttpEntity("Upgrade needed")),
+        closeRequested = CloseRequested.RequestExplicitlyAskedForClosing) should renderTo(
+        """HTTP/1.1 426 Upgrade Required
+          |Upgrade: example/2, example/1
+          |Server: pekko-http/1.0.0
+          |Date: Thu, 25 Aug 2011 09:10:29 GMT
+          |Connection: close, upgrade
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 14
+          |
+          |Upgrade needed""", close = true)
+    }
+
+    Seq[(String, HttpHeader)](
+      "typed" -> Upgrade(Seq(UpgradeProtocol("example", Some("2")))),
+      "raw" -> RawHeader("Upgrade", "example/2")).foreach {
+      case (kind, advertised) =>
+        s"an ordinary closing 200 response with its $kind Upgrade connection option" in new TestSetup() {
+          ResponseRenderingContext(
+            response = HttpResponse(StatusCodes.OK,
+              headers = List(advertised, Connection("upgrade")),
+              entity = HttpEntity("Available")),
+            closeRequested = CloseRequested.RequestExplicitlyAskedForClosing) should renderTo(
+            """HTTP/1.1 200 OK
+              |Upgrade: example/2
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Connection: close, upgrade
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 9
+              |
+              |Available""", close = true)
+        }
+    }
+
     "The 'Connection' header should be rendered correctly" in new TestSetup() {
       import org.scalatest.prop.TableDrivenPropertyChecks._
       import HttpProtocols._
@@ -771,13 +1001,13 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.1`,  NONE,    true,        CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.1`,  CLOSE,   false,       CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.1`,  CLOSE,   true,        CLOSE,       true),
-        (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.1`,  KEEPA,   false,       KEEPA,       false),
+        (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.1`,  KEEPA,   false,       CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.1`,  KEEPA,   true,        CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.0`,  NONE,    false,       CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.0`,  NONE,    true,        CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.0`,  CLOSE,   false,       CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.0`,  CLOSE,   true,        CLOSE,       true),
-        (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.0`,  KEEPA,   false,       KEEPA,       false),
+        (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.0`,  KEEPA,   false,       CLOSE,       true),
         (`HTTP/1.1`, false,      CLOSE,    `HTTP/1.0`,  KEEPA,   true,        CLOSE,       true),
         (`HTTP/1.1`, true,       NONE,     `HTTP/1.1`,  NONE,    false,       NONE,        false),
         (`HTTP/1.1`, true,       NONE,     `HTTP/1.1`,  NONE,    true,        NONE,        false),
@@ -795,14 +1025,14 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.1`,  NONE,    true,        CLOSE,       true),
         (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.1`,  CLOSE,   false,       CLOSE,       true),
         (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.1`,  CLOSE,   true,        CLOSE,       true),
-        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.1`,  KEEPA,   false,       KEEPA,       false),
-        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.1`,  KEEPA,   true,        KEEPA,       false),
+        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.1`,  KEEPA,   false,       CLOSE,       true),
+        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.1`,  KEEPA,   true,        CLOSE,       true),
         (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  NONE,    false,       CLOSE,       true),
         (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  NONE,    true,        CLOSE,       true),
         (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  CLOSE,   false,       CLOSE,       true),
         (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  CLOSE,   true,        CLOSE,       true),
-        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  KEEPA,   false,       KEEPA,       false),
-        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  KEEPA,   true,        KEEPA,       false),
+        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  KEEPA,   false,       CLOSE,       true),
+        (`HTTP/1.1`, true,       CLOSE,    `HTTP/1.0`,  KEEPA,   true,        CLOSE,       true),
         (`HTTP/1.0`, false,      NONE,     `HTTP/1.1`,  NONE,    false,       CLOSE,       true),
         (`HTTP/1.0`, false,      NONE,     `HTTP/1.1`,  NONE,    true,        CLOSE,       true),
         (`HTTP/1.0`, false,      NONE,     `HTTP/1.1`,  CLOSE,   false,       CLOSE,       true),
@@ -815,6 +1045,8 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         (`HTTP/1.0`, false,      NONE,     `HTTP/1.0`,  CLOSE,   true,        NONE,        true),
         (`HTTP/1.0`, false,      NONE,     `HTTP/1.0`,  KEEPA,   false,       KEEPA,       false),
         (`HTTP/1.0`, false,      NONE,     `HTTP/1.0`,  KEEPA,   true,        NONE,        true),
+        (`HTTP/1.0`, false,      CLOSE,    `HTTP/1.0`,  NONE,    false,       CLOSE,       true),
+        (`HTTP/1.0`, false,      CLOSE,    `HTTP/1.0`,  KEEPA,   false,       CLOSE,       true),
         (`HTTP/1.0`, false,      KEEPA,    `HTTP/1.1`,  NONE,    false,       KEEPA,       false),
         (`HTTP/1.0`, false,      KEEPA,    `HTTP/1.1`,  NONE,    true,        CLOSE,       true),
         (`HTTP/1.0`, false,      KEEPA,    `HTTP/1.1`,  CLOSE,   false,       CLOSE,       true),
@@ -854,8 +1086,9 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       //#connection-header-table
       // format: ON
 
-      def closing(requested: Boolean): CloseRequested =
-        if (requested) CloseRequested.RequestAskedForClosing
+      def closing(protocol: HttpProtocol, requestConnection: Option[Connection]): CloseRequested =
+        if (requestConnection.exists(_.hasClose)) CloseRequested.RequestExplicitlyAskedForClosing
+        else if (HttpMessage.connectionCloseExpected(protocol, requestConnection)) CloseRequested.RequestAskedForClosing
         else CloseRequested.Unspecified
 
       forAll(table)((reqProto, headReq, reqCH, resProto, resCH, resCD, renCH, close) =>
@@ -867,7 +1100,7 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
             else HttpEntity("ENTITY"), protocol = resProto),
           requestMethod = if (headReq) HttpMethods.HEAD else HttpMethods.GET,
           requestProtocol = reqProto,
-          closeRequested = closing(HttpMessage.connectionCloseExpected(reqProto, reqCH))) should renderTo(
+          closeRequested = closing(reqProto, reqCH)) should renderTo(
           s"""${resProto.value} 200 OK
                  |Server: pekko-http/1.0.0
                  |Date: Thu, 25 Aug 2011 09:10:29 GMT
@@ -889,6 +1122,29 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       })
 
     def awaitAtMost: FiniteDuration = 3.seconds.dilated
+
+    def webSocketResponse: HttpResponse = {
+      val requestHeaders = List(
+        Upgrade(Seq(UpgradeProtocol("websocket"))),
+        Connection("upgrade"),
+        `Sec-WebSocket-Key`("dGhlIHNhbXBsZSBub25jZQ=="),
+        Handshake.SecWebSocketVersionHeader,
+        `Sec-WebSocket-Protocol`(Seq("chat")))
+      val upgrade = Handshake.Server.websocketUpgrade(requestHeaders, hostHeaderPresent = true,
+        ServerSettings(system).websocketSettings, NoLogging)
+      upgrade.isDefined shouldBe true
+      upgrade.get.handleMessages(Flow[Message])
+    }
+
+    def renderUpgrade(response: HttpResponse): String = {
+      val output = Source.single(ResponseRenderingContext(response))
+        .via(rendererFactory.renderer)
+        .runWith(Sink.head)
+      Await.result(output, awaitAtMost) match {
+        case ResponseRenderingOutput.SwitchToOtherProtocol(bytes, _) => bytes.utf8String
+        case _                                                       => fail("Expected a protocol switch response")
+      }
+    }
 
     def renderTo(expected: String): Matcher[HttpResponse] =
       renderToImpl(expected, checkClose = None).compose(ResponseRenderingContext(_))

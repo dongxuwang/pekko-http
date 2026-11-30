@@ -24,7 +24,6 @@ import pekko.stream.scaladsl._
 import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
 import pekko.http.impl.util._
 import pekko.http.impl.engine.parsing.ParserOutput._
-import pekko.http.scaladsl.settings.ParserSettings
 import pekko.http.scaladsl.util.FastFuture
 import pekko.http.scaladsl.util.FastFuture._
 import pekko.http.scaladsl.model._
@@ -36,6 +35,7 @@ import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.settings.ParserSettings.ConflictingContentTypeHeaderProcessingMode
+import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ParserSettings }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.testkit._
 
@@ -85,7 +85,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         }
       }
 
-      // http://tools.ietf.org/html/rfc7230#section-3.3.3
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
       "a 200 response to a HEAD request" in new Test {
         """HTTP/1.1 200 OK
           |
@@ -93,7 +93,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
-      // http://tools.ietf.org/html/rfc7230#section-3.3.3
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
       "a 204 response" in new Test {
         """HTTP/1.1 204 OK
           |
@@ -129,6 +129,56 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         parser.onPull() shouldEqual MessageEnd
       }
 
+      "a response with repeated list-valued fields in their original order" in new Test {
+        val input = prep("""HTTP/1.1 200 OK
+          |Cache-Control: public
+          |Server: example/1
+          |Cache-Control: max-age=60
+          |Content-Length: 0
+          |
+          |""")
+        val responses = collectBlocking(rawParse(GET, input))
+        responses.size shouldBe 1
+        val cacheControl = responses.head.toOption.get.headers.collect { case header: `Cache-Control` => header }
+        cacheControl shouldEqual Seq(`Cache-Control`(CacheDirectives.`public`),
+          `Cache-Control`(CacheDirectives.`max-age`(60)))
+      }
+
+      "a response with selecting fields or a wildcard in Vary" in new Test {
+        def varyValues(input: String): Seq[String] =
+          collectBlocking(rawParse(GET, prep(input))) match {
+            case Seq(Right(response)) => response.headers.filter(_.is("vary")).map(_.value)
+            case responses            => fail(s"Expected one parsed response, got $responses")
+          }
+
+        varyValues(
+          """HTTP/1.1 200 OK
+            |Vary: Accept-Encoding, Accept-Language
+            |Content-Length: 0
+            |
+            |""") shouldEqual Seq("Accept-Encoding, Accept-Language")
+        varyValues(
+          """HTTP/1.1 200 OK
+            |Vary: *
+            |Content-Length: 0
+            |
+            |""") shouldEqual Seq("*")
+      }
+
+      "preserve split WebSocket version response fields" in new Test {
+        def versions(fieldValues: String*): Seq[Seq[Int]] = {
+          val fields = fieldValues.map(value => s"Sec-WebSocket-Version: $value")
+          val input = (Seq("HTTP/1.1 400 Bad Request") ++ fields ++ Seq("Content-Length: 0", "", "")).mkString(newLine)
+          val responses = collectBlocking(rawParse(GET, input))
+          responses.size shouldBe 1
+          responses.head.toOption.get.headers.collect { case header: `Sec-WebSocket-Version` => header.versions }
+        }
+
+        val split = versions("13", "8, 7")
+        split shouldBe Seq(Seq(13), Seq(8, 7))
+        versions("13, 8, 7").flatten shouldBe split.flatten
+      }
+
       "a response with a simple body" in new Test {
         collectBlocking(rawParse(
           GET,
@@ -139,6 +189,18 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
               |ABCD"""
           })) shouldEqual Seq(Right(HttpResponse(entity = "ABCD".getBytes)))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "an HTTP/1.1 response with separate Set-Cookie fields in received order" in new Test {
+        """HTTP/1.1 200 OK
+          |Set-Cookie: layout=compact; Expires=Thu, 01 Jan 2037 12:00:00 GMT
+          |Set-Cookie: timezone=utc
+          |Content-Length: 0
+          |
+          |""" should parseTo(
+          HttpResponse(headers = List(
+            `Set-Cookie`(HttpCookie("layout", "compact", expires = Some(DateTime(2037, 1, 1, 12)))),
+            `Set-Cookie`(HttpCookie("timezone", "utc")))))
       }
 
       "a response with a registered custom status code" in new Test {
@@ -153,9 +215,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       }
 
       "a response with an unrecognized status code" in new Test {
-        // A client must understand the class of any status code, as indicated by the first digit, and
-        // treat an unrecognized status code as being equivalent to the x00 status code of that class
-        // https://tools.ietf.org/html/rfc7231#section-6
+        // RFC 9110 section 15: apply the default behavior of an unrecognized status code's class.
+        // The parser preserves the original numeric status code.
         """HTTP/1.1 456 Totally unrecognized
           |Content-Length: 0
           |
@@ -174,6 +235,25 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           java.nio.charset.StandardCharsets.ISO_8859_1)
         s"HTTP/1.1 200 OK${newLine}föo: bar${newLine}Content-Length: 0${newLine}${newLine}" should parseTo(
           HttpResponse(headers = List(RawHeader(name, "bar"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a response at the default reason phrase limit" in new DefaultReasonLimitTest {
+        val reason = "r" * 512
+        s"HTTP/1.1 299 $reason\nContent-Length: 0\n\n" should parseTo(
+          HttpResponse(StatusCodes.custom(299, reason)))
+      }
+
+      "an unregistered 299 response with a fixed-length body" in new Test {
+        val body = "result"
+        val input = s"HTTP/1.1 299 Custom Success${newLine}Content-Length: ${body.length}${newLine}${newLine}$body"
+
+        val responses = collectBlocking(rawParse(GET, input))
+        responses.size shouldBe 1
+        val response = responses.head.toOption.get
+        response.status.intValue shouldBe 299
+        response.status.isSuccess shouldBe true
+        response.entity shouldBe HttpEntity(ByteString(body))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
@@ -343,6 +423,35 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "retain a declared response trailer when the terminating empty line arrives separately" in new Test {
+        val field = RawHeader("X-Trace", "complete")
+        val declaration = headers.Trailer(Seq(field.name))
+        val terminalChunk = LastChunk(trailer = List(field))
+        val responseStart = prep(s"""HTTP/1.1 200 OK
+          |Transfer-Encoding: chunked
+          |Content-Type: application/pdf
+          |Trailer: ${field.name}
+          |
+          |""")
+        // Chunk sizes use CRLF; header and trailer fields use the suite's line ending.
+        val beforeEmptyLine = responseStart + crlf("0\n") + prep(s"${field.name}: ${field.value}\n")
+
+        val parsed = collectBlocking(
+          Source(List(beforeEmptyLine, newLine))
+            .map(input => SessionBytes(TLSPlacebo.dummySession, ByteString(input)))
+            .via(newParserStage())
+            .filterNot(_ == NeedNextRequestMethod))
+
+        parsed match {
+          case Seq(ResponseStart(status, protocol, _, headers, _, _), EntityChunk(chunk), MessageEnd) =>
+            status shouldBe OK
+            protocol shouldBe `HTTP/1.1`
+            headers should contain(declaration)
+            chunk shouldBe terminalChunk
+          case other => fail(s"Expected a response start, one terminal chunk and a message end, got ${other}")
+        }
+      }
+
       "message end" in new Test {
         Seq(
           prep(start),
@@ -351,6 +460,33 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
             |""")) should generalRawMultiParseTo(
           Right(baseResponse.withEntity(Chunked(`application/pdf`, source(LastChunk)))))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "preserve trailer field order in parser output" in new Test {
+        val head = prep("""HTTP/1.1 200 OK
+          |Transfer-Encoding: chunked
+          |Content-Type: application/octet-stream
+          |Trailer: X-Menu-Order, X-Menu-Note
+          |
+          |""")
+        val input = head + crlf("4\nmenu\n0\n") + prep("""X-Menu-Order: starter
+          |X-Menu-Note: seasonal
+          |X-Menu-Order: dessert
+          |
+          |""")
+        // X-Menu-Order is an application list-valued field. Its repeated lines stay separate and ordered.
+        val expectedTrailers = List(
+          RawHeader("X-Menu-Order", "starter"),
+          RawHeader("X-Menu-Note", "seasonal"),
+          RawHeader("X-Menu-Order", "dessert"))
+        val outputs = collectBlocking(
+          Source.single(SessionBytes(TLSPlacebo.dummySession, ByteString(input))).via(newParserStage()))
+          .filterNot(_ == NeedNextRequestMethod)
+        outputs.head shouldBe a[ResponseStart]
+        outputs.tail shouldEqual Seq(
+          EntityChunk(Chunk(ByteString("menu"))),
+          EntityChunk(LastChunk(trailer = expectedTrailers)),
+          MessageEnd)
       }
 
       "message end with extension, trailer and remaining content" in new Test {
@@ -425,6 +561,13 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
             ErrorInfo("Response reason phrase exceeds the configured limit of 21 characters"))))
       }
 
+      "a response one byte over the default reason phrase limit" in new DefaultReasonLimitTest {
+        val reason = "r" * 513
+        s"HTTP/1.1 299 $reason\nContent-Length: 0\n\n" should parseToError(
+          MessageStartError(BadRequest,
+            ErrorInfo("Response reason phrase exceeds the configured limit of 512 characters")))
+      }
+
       "conflicting Content-Type headers" in new Test {
         """HTTP/1.1 200 OK
           |Content-Type: text/plain; charset=UTF-8
@@ -491,6 +634,10 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           ErrorInfo("A 205 response must not contain content"))))
       }
     }
+  }
+
+  private class DefaultReasonLimitTest extends Test {
+    override protected val parserSettings: ParserSettings = ClientConnectionSettings("").parserSettings
   }
 
   private class Test {

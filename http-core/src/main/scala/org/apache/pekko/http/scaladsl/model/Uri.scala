@@ -178,16 +178,16 @@ sealed abstract case class Uri(scheme: String, authority: Authority, path: Path,
     resolveUnsafe(scheme, authority.userinfo, authority.host, authority.port, path, rawQueryString, fragment, base)
 
   /**
-   * Converts this URI to an "effective HTTP request URI" as defined by
-   * http://tools.ietf.org/html/rfc7230#section-5.5
+   * Converts this URI to an "effective HTTP request URI". For HTTP/1.1 target URI reconstruction, see
+   * https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3.
    */
   def toEffectiveHttpRequestUri(hostHeaderHost: Host, hostHeaderPort: Int, securedConnection: Boolean = false,
       defaultAuthority: Authority = Authority.Empty): Uri =
     toEffectiveRequestUri(hostHeaderHost, hostHeaderPort, httpScheme(securedConnection), defaultAuthority)
 
   /**
-   * Converts this URI to an "effective request URI" as defined by
-   * http://tools.ietf.org/html/rfc7230#section-5.5
+   * Converts this URI to an "effective request URI". For HTTP/1.1 target URI reconstruction, see
+   * https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3.
    */
   def toEffectiveRequestUri(hostHeaderHost: Host, hostHeaderPort: Int, defaultScheme: String,
       defaultAuthority: Authority = Authority.Empty): Uri =
@@ -202,7 +202,7 @@ sealed abstract case class Uri(scheme: String, authority: Authority, path: Path,
 
   /**
    * Converts this URI into an HTTP request target "origin-form" as defined by
-   * https://tools.ietf.org/html/rfc7230#section-5.3.
+   * https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.1.
    *
    * Note that the resulting URI instance is not a valid RFC 3986 URI! (As it might
    * be a "relative" URI with a part component starting with a double slash.)
@@ -295,7 +295,8 @@ object Uri {
   def from(scheme: String = "", userinfo: String = "", host: String = "", port: Int = 0, path: String = "",
       queryString: Option[String] = None, fragment: Option[String] = None,
       mode: Uri.ParsingMode = Uri.ParsingMode.Relaxed): Uri =
-    apply(scheme, Authority(Host(host, UTF8, mode), normalizePort(port, scheme), userinfo), Path(path), queryString,
+    apply(scheme, Authority(Host(host, UTF8, mode), normalizePortForScheme(port, scheme), userinfo), Path(path),
+      queryString,
       fragment)
 
   /**
@@ -323,7 +324,7 @@ object Uri {
 
   /**
    * Parses the given string into an HTTP request target URI as defined by
-   * http://tools.ietf.org/html/rfc7230#section-5.3.
+   * https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.
    * If the given string is not a valid URI the method throws an `IllegalUriException`.
    *
    * @param mode if `Relaxed`, accepts unencoded visible 7-bit ASCII characters in addition to the RFC.
@@ -335,7 +336,7 @@ object Uri {
   /**
    * Parses the given string as if it were the value of an HTTP/2 ":path" pseudo-header.
    * The result is a path and a query string as defined in
-   * https://tools.ietf.org/html/rfc7540#section-8.1.2.3
+   * https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
    * If the given string is not a valid path or query string the method throws an `IllegalUriException`.
    *
    * @param mode if `Relaxed`, accepts unencoded visible 7-bit ASCII characters in addition to the RFC.
@@ -348,9 +349,8 @@ object Uri {
 
   /**
    * Parses the given string as if it were the value of an HTTP/2 ":authority" pseudo-header.
-   * The result is an authority object.
-   * https://tools.ietf.org/html/rfc7540#section-8.1.2.3
-   * If the given string is not a valid path or query string the method throws an `IllegalUriException`.
+   * The result is an authority object (https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1).
+   * If the given string is not a valid authority the method throws an `IllegalUriException`.
    *
    * @param mode if `Relaxed`, accepts unencoded visible 7-bit ASCII characters in addition to the RFC.
    */
@@ -376,8 +376,8 @@ object Uri {
   }
 
   /**
-   * Converts a set of URI components to an "effective HTTP request URI" as defined by
-   * http://tools.ietf.org/html/rfc7230#section-5.5.
+   * Converts a set of URI components to an "effective HTTP request URI".
+   * For HTTP/1.1 target URI reconstruction, see https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3.
    */
   def effectiveHttpRequestUri(scheme: String, host: Host, port: Int, path: Path, query: Option[String],
       fragment: Option[String],
@@ -387,8 +387,8 @@ object Uri {
       hostHeaderPort, defaultAuthority)
 
   /**
-   * Converts a set of URI components to an "effective request URI" as defined by
-   * http://tools.ietf.org/html/rfc7230#section-5.5.
+   * Converts a set of URI components to an "effective request URI".
+   * For HTTP/1.1 target URI reconstruction, see https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3.
    */
   def effectiveRequestUri(scheme: String, host: Host, port: Int, path: Path, query: Option[String],
       fragment: Option[String],
@@ -429,8 +429,13 @@ object Uri {
     def nonEmpty = !isEmpty
     def normalizedForHttp(encrypted: Boolean = false) =
       normalizedFor(httpScheme(encrypted))
+
+    /**
+     * Removes the default port for the supplied scheme, irrespective of the scheme's case.
+     * The scheme is used only to look up the default port; it is not rewritten.
+     */
     def normalizedFor(scheme: String): Authority = {
-      val normalizedPort = normalizePort(port, scheme)
+      val normalizedPort = normalizePortForScheme(port, scheme)
       if (normalizedPort == port) this else copy(port = normalizedPort)
     }
     override def toString = UriRendering.AuthorityRenderer.render(new StringRendering, this).get
@@ -777,11 +782,16 @@ object Uri {
     }
   }
 
+  private final val NoDefaultPort = -1
+
   private val defaultPorts: Map[String, Int] =
     Map("ftp" -> 21, "ssh" -> 22, "telnet" -> 23, "smtp" -> 25, "domain" -> 53, "tftp" -> 69, "http" -> 80, "ws" -> 80,
       "pop3" -> 110, "nntp" -> 119, "imap" -> 143, "snmp" -> 161, "ldap" -> 389, "https" -> 443, "wss" -> 443,
       "imaps" -> 993,
-      "nfs" -> 2049).withDefaultValue(-1)
+      "nfs" -> 2049).withDefaultValue(NoDefaultPort)
+
+  private lazy val schemesByDefaultPort: Map[Int, List[String]] =
+    defaultPorts.toList.groupMap(_._2)(_._1)
 
   sealed trait ParsingMode extends pekko.http.javadsl.model.Uri.ParsingMode
   object ParsingMode {
@@ -895,6 +905,33 @@ object Uri {
       case -1 => scheme
       case ix => fail(s"Invalid URI scheme, unexpected character at pos $ix ('${scheme.charAt(ix)}')")
     }
+  }
+
+  // The parser uses normalizePort directly; component callers can supply a noncanonical scheme spelling.
+  private def normalizePortForScheme(port: Int, scheme: String): Int =
+    if ((port >> 16) != 0) normalizePort(port, scheme)
+    else if (port == 0) 0
+    else {
+      val default = defaultPorts(scheme)
+      if (default == port || (default == NoDefaultPort && matchesDefaultScheme(port, scheme))) 0
+      else port
+    }
+
+  private def matchesDefaultScheme(port: Int, scheme: String): Boolean = {
+    var candidates = schemesByDefaultPort.getOrElse(port, Nil)
+    while (candidates.nonEmpty) {
+      val candidate = candidates.head
+      val length = candidate.length
+      if (scheme.length == length) {
+        var i = 0
+        while (i < length && pekko.http.impl.util.CharUtils.toLowerCase(scheme.charAt(i)) == candidate.charAt(i)) {
+          i += 1
+        }
+        if (i == length) return true
+      }
+      candidates = candidates.tail
+    }
+    false
   }
 
   private[http] def normalizePort(port: Int, scheme: String): Int =

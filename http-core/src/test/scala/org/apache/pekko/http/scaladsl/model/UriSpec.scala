@@ -585,7 +585,7 @@ class UriSpec extends AnyWordSpec with Matchers {
 
   "URIs" should {
 
-    // http://tools.ietf.org/html/rfc3986#section-1.1.2
+    // https://www.rfc-editor.org/rfc/rfc3986.html#section-1.1.2
     "be correctly parsed from and rendered to simple test examples" in {
 
       // #valid-uri-examples
@@ -664,7 +664,7 @@ class UriSpec extends AnyWordSpec with Matchers {
 
     "properly complete a normalization cycle" in {
 
-      // http://tools.ietf.org/html/rfc3986#section-6.2.2
+      // https://www.rfc-editor.org/rfc/rfc3986.html#section-6.2.2
       normalize("eXAMPLE://a/./b/../b/%63/%7bfoo%7d") shouldEqual "example://a/b/c/%7Bfoo%7D"
 
       // more examples
@@ -820,7 +820,7 @@ class UriSpec extends AnyWordSpec with Matchers {
       // #illegal-cases-immediate-exception
     }
 
-    // http://tools.ietf.org/html/rfc3986#section-5.4
+    // https://www.rfc-editor.org/rfc/rfc3986.html#section-5.4
     "pass the RFC 3986 reference resolution examples" when {
       val base = parseAbsolute("http://a/b/c/d;p?q")
       def resolve(uri: String) = parseAndResolve(uri, base).toString
@@ -875,6 +875,27 @@ class UriSpec extends AnyWordSpec with Matchers {
         resolve("g#s/../x") shouldEqual "http://a/b/c/g#s/../x"
 
         resolve("http:g") shouldEqual "http:g"
+      }
+    }
+
+    "distinguish absent and explicitly empty queries when resolving a URI reference" in {
+      val prefix = "https://example.com/catalog"
+      val base = Uri(s"$prefix?page=2")
+      val cases = Seq(
+        ("", "page=2", "?page=2"),
+        ("#details", "page=2", "?page=2#details"),
+        ("?", "", "?"),
+        ("?#details", "", "?#details"))
+
+      for ((reference, expectedQuery, expectedSuffix) <- cases) {
+        withClue(s"resolving '$reference': ") {
+          val parsedAndResolved = Uri.parseAndResolve(reference, base)
+          val resolvedModel = Uri(reference).resolvedAgainst(base)
+          parsedAndResolved shouldEqual resolvedModel
+          parsedAndResolved.path shouldEqual base.path
+          parsedAndResolved.rawQueryString shouldBe Some(expectedQuery)
+          parsedAndResolved.toString shouldEqual s"$prefix$expectedSuffix"
+        }
       }
     }
 
@@ -935,9 +956,36 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri("ftp://host/").effectivePort shouldEqual 21
       Uri("http://host:9090/").effectivePort shouldEqual 9090
       Uri("https://host/").effectivePort shouldEqual 443
+      Uri("ws://host/").effectivePort shouldEqual 80
+      Uri("wss://host/").effectivePort shouldEqual 443
 
       Uri("https://host/").withPort(4450).effectivePort shouldEqual 4450
       Uri("https://host:3030/").withPort(4450).effectivePort shouldEqual 4450
+    }
+
+    "normalize default ports in component-built URIs with mixed-case schemes" in {
+      for ((scheme, lowerScheme, port) <- Seq(("HtTp", "http", 80), ("hTtPs", "https", 443))) {
+        val parsed = Uri(s"$scheme://EXAMPLE.com:$port/catalog")
+        val fromComponents = Uri.from(scheme = scheme, host = "EXAMPLE.com", port = port, path = "/catalog")
+        fromComponents shouldEqual parsed
+        fromComponents.authority.port shouldEqual 0
+        fromComponents.effectivePort shouldEqual port
+        fromComponents.toString shouldEqual s"$lowerScheme://example.com/catalog"
+        Uri.from(scheme = lowerScheme, host = "EXAMPLE.com", port = port, path = "/catalog") shouldEqual parsed
+        fromComponents.withPort(port).authority.port shouldEqual port
+      }
+    }
+
+    "normalize explicit authorities for mixed-case schemes without dropping non-default ports" in {
+      val authority = Uri.Authority(Host("example.com"), 443)
+      authority.normalizedFor("hTtPs") shouldEqual authority.copy(port = 0)
+      authority.normalizedFor("https") shouldEqual authority.copy(port = 0)
+      authority.normalizedFor("HtTp") shouldEqual authority
+      authority.normalizedFor("custom") shouldEqual authority
+      val nonDefault = authority.copy(port = 8443)
+      nonDefault.normalizedFor("hTtPs") shouldEqual nonDefault
+      Uri.from(scheme = "hTtPs", host = "example.com", port = 8443, path = "/catalog") shouldEqual
+      Uri("https://example.com:8443/catalog")
     }
 
     "parse authority" in {

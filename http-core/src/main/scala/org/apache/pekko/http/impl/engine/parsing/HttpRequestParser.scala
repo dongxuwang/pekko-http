@@ -74,6 +74,9 @@ private[http] final class HttpRequestParser(
       private var uriBytes: ByteString = null
       // whether `protocol` of the underlying parser belongs to the message currently being parsed
       private var protocolParsed: Boolean = false
+      private var explicitHttp10Close = false
+
+      override protected def onExplicitHttp10Close(): Unit = explicitHttp10Close = true
 
       override def onPush(): Unit = handleParserOutput(parseSessionBytes(grab(in)))
       override def onPull(): Unit = handleParserOutput(doPull())
@@ -100,6 +103,7 @@ private[http] final class HttpRequestParser(
           uri = null
           uriBytes = null
           protocolParsed = false
+          explicitHttp10Close = false
           var cursor = parseMethod(input, offset)
           cursor = parseRequestTarget(input, cursor)
           cursor = parseProtocol(input, cursor)
@@ -202,7 +206,7 @@ private[http] final class HttpRequestParser(
 
       override def onBadProtocol(input: ByteString): Nothing = throw new ParsingException(HttpVersionNotSupported, "")
 
-      // http://tools.ietf.org/html/rfc7230#section-3.3
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
       override def parseEntity(headers: List[HttpHeader], protocol: HttpProtocol, input: ByteString, bodyStart: Int,
           clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
           expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
@@ -219,9 +223,12 @@ private[http] final class HttpRequestParser(
                 `Raw-Request-URI`(uriBytes.decodeString(HttpCharsets.`US-ASCII`.nioCharset)) :: headers
               else headers
 
-            val attributes: Map[AttributeKey[?], Any] =
+            val attributes0: Map[AttributeKey[?], Any] =
               if (settings.includeSslSessionAttribute) Map(AttributeKeys.sslSession -> SslSessionInfo(sslSession))
               else Map.empty
+            val attributes =
+              if (explicitHttp10Close) attributes0.updated(ExplicitHttp10Close, ())
+              else attributes0
 
             val requestStart =
               if (method == HttpMethods.GET) {
@@ -234,8 +241,16 @@ private[http] final class HttpRequestParser(
                     RequestStart(method, uri, protocol, attributes, allHeaders0, createEntity,
                       continueExpectationActive, closeAfterResponseCompletion)
                 }
-              } else RequestStart(method, uri, protocol, attributes, allHeaders0, createEntity,
-                continueExpectationActive, closeAfterResponseCompletion)
+              } else {
+                // RFC 9112 sections 3.2.4 and 3.3: the asterisk target carries no authority, path or query.
+                // Keep the original uriBytes for optional raw request target capture.
+                val targetUri =
+                  if (method == HttpMethods.OPTIONS && protocol == HttpProtocols.`HTTP/1.1` &&
+                    uriBytes.length == 1 && uriBytes(0) == '*'.toByte) Uri.Empty
+                  else uri
+                RequestStart(method, targetUri, protocol, attributes, allHeaders0, createEntity,
+                  continueExpectationActive, closeAfterResponseCompletion)
+              }
 
             emit(requestStart)
           }

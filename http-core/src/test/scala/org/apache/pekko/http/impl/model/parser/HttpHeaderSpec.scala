@@ -39,6 +39,40 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
   val `application/vnd.spray` = MediaType.applicationBinary("vnd.spray", MediaType.Compressible)
   val PROPFIND = HttpMethod.custom("PROPFIND")
 
+  "normalize a UTC leap second in Date across all three HTTP-date forms" in {
+    val canonical = "Sat, 31 Dec 2016 23:59:59 GMT"
+    val clicks = 1483228799000L
+
+    def assertDate(header: Date): Unit = {
+      header.value shouldBe canonical
+      header.date.second shouldBe 59
+      header.date.clicks shouldBe clicks
+    }
+
+    for (value <- Seq("Sat, 31 Dec 2016 23:59:60 GMT", "Sat Dec 31 23:59:60 2016")) {
+      HttpHeader.parse("Date", value) match {
+        case HttpHeader.ParsingResult.Ok(header: Date, Nil) => assertDate(header)
+        case other                                          => fail(s"Expected a modeled Date without warnings, got $other")
+      }
+    }
+
+    val rfc850 = new HeaderParser("Saturday, 31-Dec-16 23:59:60 GMT" + org.parboiled2.EOI) {
+      override protected def rfc850Now: Instant = Instant.parse("2026-01-01T00:00:00Z")
+    }
+    HeaderParser.dispatch(rfc850, "date") match {
+      case HeaderParser.Success(header: Date) => assertDate(header)
+      case other                              => fail(s"Expected a modeled Date, got $other")
+    }
+
+    pekko.http.javadsl.model.HttpHeader.parse("Date", "Tue, 30 Jun 2015 23:59:60 GMT") match {
+      case header: pekko.http.javadsl.model.headers.Date =>
+        header.date().second() shouldBe 59
+        header.date().clicks() shouldBe 1435708799000L
+        header.value() shouldBe "Tue, 30 Jun 2015 23:59:59 GMT"
+      case other => fail(s"Expected a Java Date, got $other")
+    }
+  }
+
   "RFC 850 uses a rolling UTC timestamp cutoff without changing cookie expiry" in {
     def parseAt(now: String, name: String, value: String): HeaderParser.Result =
       HeaderParser.dispatch(new HeaderParser(value + org.parboiled2.EOI) {
@@ -65,6 +99,23 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     HeaderParser.Success(Date(DateTime(1974, 2, 28, 12, 0, 1)))
     parseAt(now, "set-cookie", "sid=value; Expires=Tuesday, 23-Nov-76 12:00:00 GMT") shouldBe
     HeaderParser.Success(`Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime(1976, 11, 23, 12)))))
+  }
+
+  "parse a standard space-padded asctime day in date response headers" in {
+    val instant = DateTime(2026, 1, 5, 12, 34, 56)
+    val value = "Mon Jan  5 12:34:56 2026"
+    val canonical = "Mon, 05 Jan 2026 12:34:56 GMT"
+    val headers = Seq[HttpHeader](Date(instant), Expires(instant), `Last-Modified`(instant), `Retry-After`(instant))
+
+    for (expected <- headers) {
+      HttpHeader.parse(expected.name, value) match {
+        case HttpHeader.ParsingResult.Ok(header, Nil) =>
+          header shouldEqual expected
+          header.value shouldEqual canonical
+        case other =>
+          fail(s"Expected modeled ${expected.name}, got $other")
+      }
+    }
   }
 
   "Partitioned Set-Cookie" - {
@@ -187,6 +238,18 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
   "The HTTP header model must correctly parse and render the headers" - {
 
+    "Accept retains an explicitly empty field" in {
+      val value = ""
+      s"Accept: $value" =!= Accept(Seq.empty).renderedTo(value)
+
+      pekko.http.javadsl.model.HttpHeader.parse("Accept", value) match {
+        case header: pekko.http.javadsl.model.headers.Accept =>
+          header.getMediaRanges().iterator().hasNext shouldBe false
+          header.value shouldBe value
+        case other => fail(s"Expected a modeled empty Accept header, got $other")
+      }
+    }
+
     "Accept" in {
       "Accept: audio/midi;q=0.2, audio/basic" =!=
         Accept(`audio/midi`.withQValue(0.2), `audio/basic`)
@@ -265,6 +328,21 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Accept-Ranges: none" =!= `Accept-Ranges`()
     }
 
+    "Accept-Ranges range unit casing" in {
+      "Accept-Ranges: bYtEs, BytesCustom" =!=
+        `Accept-Ranges`(RangeUnits.Bytes, RangeUnits.Other("BytesCustom")).renderedTo("bytes, BytesCustom")
+      "Accept-Ranges: nOnE" =!= `Accept-Ranges`().renderedTo("none")
+      "Accept-Ranges: NoneCustom" =!= `Accept-Ranges`(RangeUnits.Other("NoneCustom"))
+    }
+
+    for (unit <- Seq("bytes-custom", "none-custom")) {
+      s"Accept-Ranges extension unit $unit" in {
+        val expected = `Accept-Ranges`(RangeUnits.Other(unit))
+        s"Accept-Ranges: $unit" =!= expected.renderedTo(unit)
+        pekko.http.javadsl.model.HttpHeader.parse("Accept-Ranges", unit) shouldEqual expected
+      }
+    }
+
     "Accept-Query" in {
       "Accept-Query: " =!= `Accept-Query`(Seq.empty[MediaRange])
       // basic token form
@@ -332,6 +410,23 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Accept-Language: es-419, es" =!= `Accept-Language`(Language("es", "419"), Language("es"))
     }
 
+    "case-insensitive content negotiation weights" in {
+      for (key <- Seq("q", "Q")) {
+        s"Accept: text/plain;Format=flowed;$key=0.5, text/*;$key=0.4" =!=
+          Accept(`text/plain`.withParams(Map("Format" -> "flowed")).withQValue(0.5), `text/*`.withQValue(0.4))
+            .renderedTo("text/plain; Format=flowed;q=0.5, text/*;q=0.4")
+        s"Accept-Charset: UTF-8;$key=0.5" =!=
+          `Accept-Charset`(`UTF-8`.withQValue(0.5)).renderedTo("UTF-8;q=0.5")
+        s"Accept-Encoding: gzip;$key=0.5" =!= `Accept-Encoding`(gzip.withQValue(0.5)).renderedTo("gzip;q=0.5")
+        s"Accept-Language: en-US;$key=0.5" =!=
+          `Accept-Language`(Language("en", "US").withQValue(0.5)).renderedTo("en-US;q=0.5")
+      }
+
+      // Accept-Query is a Structured Field, where q is an ordinary media type parameter.
+      "Accept-Query: application/json;q=quality" =!=
+        `Accept-Query`(MediaRange(`application/json`.withParams(Map("q" -> "quality"))))
+    }
+
     "Age" in {
       "Age: 3600" =!= Age(3600)
     }
@@ -340,6 +435,23 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Allow: " =!= Allow()
       "Allow: GET, PUT" =!= Allow(GET, PUT)
       "Allow: GET, PROPFIND, PUT" =!= Allow(GET, PROPFIND, PUT)
+    }
+
+    "Allow keeps method names distinct by case" in {
+      import scala.jdk.CollectionConverters._
+
+      val value = "GET, Get"
+      val scalaAllow =
+        Allow.parseFromValueString(value).fold(errors => fail(errors.mkString(", ")), parsed => parsed)
+      scalaAllow.methods shouldBe Seq(GET, HttpMethod.custom("Get"))
+      (scalaAllow.methods.head should be).theSameInstanceAs(GET)
+      scalaAllow.value shouldBe value
+
+      val javaAllow = pekko.http.javadsl.model.HttpHeader.parse("Allow", value) match {
+        case header: pekko.http.javadsl.model.headers.Allow => header
+        case other                                          => fail(s"Expected a modeled Allow header, got $other")
+      }
+      javaAllow.getMethods().asScala.iterator.map(_.name()).toVector shouldBe Vector("GET", "Get")
     }
 
     "Authorization" in {
@@ -395,6 +507,65 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         `Cache-Control`(`private`(), immutableDirective)
     }
 
+    "Cache-Control freshness lifetime directive names are case-insensitive" in {
+      "Cache-Control: Max-Age=60, S-MaxAge=120, Max-Age-Policy=stable" =!=
+        `Cache-Control`(`max-age`(60), `s-maxage`(120), CacheDirective.custom("Max-Age-Policy", Some("stable")))
+          .renderedTo("max-age=60, s-maxage=120, Max-Age-Policy=stable")
+      "Cache-Control: max-age=60, s-maxage=120" =!= `Cache-Control`(`max-age`(60), `s-maxage`(120))
+    }
+
+    "Cache-Control modeled name casing" - {
+      for ((value, expected, rendered) <- Seq(
+          ("No-StOrE", `no-store`, "no-store"),
+          ("No-TrAnSfOrM", `no-transform`, "no-transform"),
+          ("MaX-StAlE", `max-stale`(None), "max-stale"),
+          ("MaX-StAlE=15", `max-stale`(Some(15)), "max-stale=15"),
+          ("MiN-FrEsH=25", `min-fresh`(25), "min-fresh=25"),
+          ("OnLy-If-CaChEd", `only-if-cached`, "only-if-cached"),
+          ("PuBlIc", `public`, "public"),
+          ("PrIvAtE", `private`(), "private"),
+          ("""PrIvAtE="X-Color,X-Theme"""", `private`("X-Color", "X-Theme"), """private="X-Color,X-Theme""""),
+          ("No-CaChE", `no-cache`, "no-cache"),
+          ("""No-CaChE="X-Title"""", `no-cache`("X-Title"), """no-cache="X-Title""""),
+          ("MuSt-ReVaLiDaTe", `must-revalidate`, "must-revalidate"),
+          ("PrOxY-ReVaLiDaTe", `proxy-revalidate`, "proxy-revalidate"),
+          ("ImMuTaBlE", immutableDirective, "immutable"))) {
+        s"recognizes $value" in {
+          s"Cache-Control: $value" =!= `Cache-Control`(expected).renderedTo(rendered)
+        }
+      }
+
+      "preserves extension names sharing a modeled prefix" in {
+        "Cache-Control: No-StOrE-Policy=Custom, PrIvAtE-Fields=Theme, MaX-StAlE-Policy=Long" =!=
+          `Cache-Control`(
+            CacheDirective.custom("No-StOrE-Policy", Some("Custom")),
+            CacheDirective.custom("PrIvAtE-Fields", Some("Theme")),
+            CacheDirective.custom("MaX-StAlE-Policy", Some("Long")))
+      }
+    }
+
+    "Cache-Control quoted numeric argument interoperability" - {
+      for ((incoming, canonical, expected) <- Seq(
+          ("""max-age="60"""", "max-age=60", `max-age`(60)),
+          ("""s-maxage="120"""", "s-maxage=120", `s-maxage`(120)),
+          ("""max-stale="15"""", "max-stale=15", `max-stale`(Some(15L))),
+          ("""min-fresh="25"""", "min-fresh=25", `min-fresh`(25)))) {
+        s"normalizes $incoming" in {
+          val typed = `Cache-Control`(expected)
+          s"Cache-Control: $canonical" =!= typed
+          s"Cache-Control: $incoming" =!= typed.renderedTo(canonical)
+          org.apache.pekko.http.javadsl.model.HttpHeader.parse("Cache-Control", incoming) shouldBe typed
+        }
+      }
+
+      "keeps bare max-stale, field-name arguments and extensions" in {
+        "Cache-Control: max-stale" =!= `Cache-Control`(`max-stale`(None))
+        """Cache-Control: no-cache="X-Theme,X-Color"""" =!= `Cache-Control`(`no-cache`("X-Theme", "X-Color"))
+        """Cache-Control: preview-window="two words"""" =!= `Cache-Control`(
+          CacheDirective.custom("preview-window", Some("two words")))
+      }
+    }
+
     "Cache-Control with whitespace before the list separator" in {
       "Cache-Control: no-store , public" =!=> "no-store, public"
       "Cache-Control: no-transform , public" =!=> "no-transform, public"
@@ -415,6 +586,23 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     "Connection" in {
       "Connection: close" =!= Connection("close")
       "Connection: pipapo, close" =!= Connection("pipapo", "close")
+    }
+
+    "zero-directive Cache-Control is preserved without errors by generic parsing" in {
+      val name = "cAcHe-CoNtRoL"
+      for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
+        val raw = RawHeader(name, rawValue)
+        HttpHeader.parse(name, received) shouldBe HttpHeader.ParsingResult.Ok(raw, Nil)
+        org.apache.pekko.http.javadsl.model.HttpHeader.parse(name, received) shouldBe raw
+      }
+      HttpHeader.parse("X-Example", "") shouldBe HttpHeader.ParsingResult.Ok(RawHeader("X-Example", ""), Nil)
+    }
+
+    "zero-directive Cache-Control explicitly fails modeled parsing" in {
+      for (value <- Seq("", " \t", ",", ", ,"))
+        `Cache-Control`.parseFromValueString(value) shouldBe Left(
+          List(ErrorInfo("Cache-Control requires at least one directive")))
+      `Cache-Control`.parseFromValueString("max-age=60") shouldBe Right(`Cache-Control`(`max-age`(60)))
     }
 
     "list headers with empty list elements (RFC 9110 section 5.6.1)" in {
@@ -446,7 +634,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
 
     "a list header that requires an element but contains only empty list elements is not parsed" in {
-      for ((name, value) <- List("Cache-Control" -> ",", "Connection" -> ", ,", "If-None-Match" -> ",")) {
+      for ((name, value) <- List("Connection" -> ", ,", "If-None-Match" -> ",")) {
         val HttpHeader.ParsingResult.Ok(header, errors) = HttpHeader.parse(name, value)
         withClue(s"$name: $value parsed to $header: ") {
           header shouldBe a[RawHeader]
@@ -458,6 +646,26 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     "a list header that allows no elements accepts only empty list elements" in {
       val HttpHeader.ParsingResult.Ok(header, Nil) = HttpHeader.parse("Allow", ", ,")
       header shouldEqual Allow()
+    }
+
+    for (extensionType <- Seq("inline-preview", "AttachmentPreview", "form-data-preview")) {
+      s"Content-Disposition preserves extension token $extensionType" in {
+        val value = s"""$extensionType; filename="report.txt""""
+        val expected =
+          `Content-Disposition`(ContentDispositionTypes.Ext(extensionType), Map("filename" -> "report.txt"))
+        s"Content-Disposition: $value" =!= expected
+        pekko.http.javadsl.model.HttpHeader.parse("Content-Disposition", value) shouldBe expected
+      }
+    }
+
+    "Content-Disposition recognizes complete built-in types case-insensitively" in {
+      val builtIns = Seq("INLINE" -> ContentDispositionTypes.inline, "Attachment" -> ContentDispositionTypes.attachment,
+        "FORM-DATA" -> ContentDispositionTypes.`form-data`)
+      val filename = """filename="report.txt""""
+      for ((spelling, disposition) <- builtIns) {
+        val expected = `Content-Disposition`(disposition, Map("filename" -> "report.txt"))
+        s"Content-Disposition: $spelling; $filename" =!= expected.renderedTo(s"${disposition.name}; $filename")
+      }
     }
 
     "Content-Disposition" in {
@@ -495,15 +703,81 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
           "attachment; filename=\"esc-???.x\"; filename*=UTF-8''esc-%22%5C%25.x")
     }
 
+    "Content-Disposition accepts whitespace after filename* before the next parameter" in {
+      val headerName = "Content-Disposition"
+      val expected =
+        `Content-Disposition`(ContentDispositionTypes.attachment, Map("filename" -> "report.txt", "size" -> "12"))
+      for (separator <- Seq(";", " ;")) {
+        val value = s"attachment; filename*=UTF-8''report.txt${separator} size=12"
+        HttpHeader.parse(headerName, value) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+        pekko.http.javadsl.model.HttpHeader.parse(headerName, value) shouldBe expected
+      }
+    }
+
     "Content-Encoding" in {
       "Content-Encoding: gzip" =!= `Content-Encoding`(gzip)
       "Content-Encoding: compress, pipapo" =!= `Content-Encoding`(compress, HttpEncoding.custom("pipapo"))
     }
 
+    "Content-Encoding retains zero codings without generic diagnostics" in {
+      val name = "cOnTeNt-EnCoDiNg"
+      for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
+        val expected = RawHeader(name, rawValue)
+        HttpHeader.parse(name, received) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+        pekko.http.javadsl.model.HttpHeader.parse(name, received) shouldBe expected
+        `Content-Encoding`.parseFromValueString(received) match {
+          case Left(errors)  => errors.map(_.summary) shouldBe List("Content-Encoding requires at least one coding")
+          case Right(header) => fail(s"Expected a zero-coding field to remain raw, got $header")
+        }
+      }
+    }
+
+    "Content-Encoding resolves a mixed-case registered coding" in {
+      val value = "GZip, pipapo"
+      val canonical = "gzip, pipapo"
+      s"Content-Encoding: $value" =!= `Content-Encoding`(gzip, HttpEncoding.custom("pipapo")).renderedTo(canonical)
+
+      pekko.http.javadsl.model.HttpHeader.parse("Content-Encoding", value) match {
+        case header: pekko.http.javadsl.model.headers.ContentEncoding =>
+          val encodings = header.getEncodings().iterator()
+          encodings.next().value() shouldBe "gzip"
+          encodings.next().value() shouldBe "pipapo"
+          encodings.hasNext shouldBe false
+          header.value shouldBe canonical
+        case other => fail(s"Expected a modeled Content-Encoding header, got $other")
+      }
+    }
+
+    "Content-Language parses ordered language tags and renders their original spelling" in {
+      val expected = `Content-Language`(
+        Language("zh-Hant-TW"),
+        Language("es-419"),
+        Language("en-US-u-ca-gregory"),
+        Language("X-pekko"),
+        Language("i-default"),
+        Language("en"),
+        Language("en"))
+      "Content-Language: zh-Hant-TW, es-419, en-US-u-ca-gregory, X-pekko, i-default, en, en" =!=
+        expected.renderedTo("zh-Hant-TW, es-419, en-US-u-ca-gregory, X-pekko, i-default, en, en")
+      "Content-Language: " =!= `Content-Language`(Seq.empty).renderedTo("")
+      `Content-Language`.parseFromValueString("de-CH-1901, zh-cmn-Hans-CN, en-x-pekko").map(_.languages) shouldBe
+      Right(Seq(Language("de-CH-1901"), Language("zh-cmn-Hans-CN"), Language("en-x-pekko")))
+    }
+
     "Content-Length" in {
       "Content-Length: 42" =!= `Content-Length`(42)
-      "Content-Length: 12345678901234567890123456789" =!= `Content-Length`(999999999999999999L)
-        .renderedTo("999999999999999999")
+      val maximum = Long.MaxValue.toString
+      s"Content-Length: $maximum" =!= `Content-Length`(Long.MaxValue)
+      s"Content-Length: 000$maximum" =!= `Content-Length`(Long.MaxValue).renderedTo(maximum)
+      org.apache.pekko.http.javadsl.model.HttpHeader.parse("Content-Length", maximum) shouldBe
+      `Content-Length`(Long.MaxValue)
+
+      val beyondMaximum = (BigInt(Long.MaxValue) + 1).toString
+      HttpHeader.parse("Content-Length", beyondMaximum) match {
+        case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+        case other                                             => fail(s"Expected a modeled-header parsing failure, got $other")
+      }
+      org.apache.pekko.http.javadsl.model.HttpHeader.parse("Content-Length", beyondMaximum) shouldBe a[RawHeader]
     }
 
     "Content-Location" in {
@@ -548,6 +822,31 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Content-Range: bytes */12345678901234567890123456789" =!= `Content-Range`(
         ContentRange.Unsatisfiable(999999999999999999L))
         .renderedTo("bytes */999999999999999999")
+    }
+
+    "Content-Range distinguishes extension and byte ranges in the public model" in {
+      def parseJava(value: String): pekko.http.javadsl.model.headers.ContentRange =
+        pekko.http.javadsl.model.HttpHeader.parse("Content-Range", value)
+          .asInstanceOf[pekko.http.javadsl.model.headers.ContentRange]
+
+      val value = "items 2-4/12"
+      val expected = `Content-Range`(RangeUnits.Other("items"), ContentRange.Other("2-4/12"))
+      HttpHeader.parse("Content-Range", value) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+
+      val extensionHeader = parseJava(value)
+      extensionHeader.rangeUnit().name() shouldBe "items"
+      val extensionRange = extensionHeader.contentRange()
+      extensionRange.isByteContentRange() shouldBe false
+      extensionRange.getOtherValue() shouldBe java.util.Optional.of("2-4/12")
+      extensionRange.isOther() shouldBe true
+
+      val byteRange = parseJava("bytes 2-4/12").contentRange()
+      byteRange.isByteContentRange() shouldBe true
+      byteRange.isOther() shouldBe false
+    }
+
+    "Content-Range range unit casing" in {
+      "Content-Range: ByTeS 0-1/10" =!= `Content-Range`(ContentRange(0, 1, 10)).renderedTo("bytes 0-1/10")
     }
 
     "Cookie (RFC 6265)" in {
@@ -617,6 +916,37 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       }
     }
 
+    "opaque entity-tag rendering" - {
+      val tag = EntityTag("revision\\East")
+      val weakTag = tag.copy(weak = true)
+      val otherTag = EntityTag("West")
+      for ((name, value, expected) <- Seq(
+          ("ETag", """W/"revision\East"""", ETag(weakTag)),
+          ("If-Match", """"revision\East", "West"""", `If-Match`(tag, otherTag)),
+          ("If-None-Match", """W/"revision\East", "West"""", `If-None-Match`(weakTag, otherTag)),
+          ("If-Range", """"revision\East"""", `If-Range`(tag)))) {
+        s"$name preserves a literal backslash" in {
+          val header = HttpHeader.parse(name, value) match {
+            case HttpHeader.ParsingResult.Ok(header, Nil) => header
+            case other                                    => fail(s"Expected a modeled $name without errors, got $other")
+          }
+          header shouldBe expected
+          header.value shouldBe value
+          HttpHeader.parse(name, header.value) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+          org.apache.pekko.http.javadsl.model.HttpHeader.parse(name, value).value() shouldBe value
+
+          val rendered = new ByteArrayRendering(64) ~~ header
+          new String(rendered.get, java.nio.charset.StandardCharsets.ISO_8859_1) shouldBe s"$name: $value\r\n"
+        }
+      }
+
+      "keeps empty and case-distinct tags unchanged" in {
+        "ETag: \"\"" =!= ETag("")
+        """ETag: "EaSt"""" =!= ETag("EaSt")
+        EntityTag.matches(EntityTag("EaSt"), EntityTag("east"), weakComparison = true) shouldBe false
+      }
+    }
+
     "ETag" in {
       """ETag: "938fz3f83z3z38z"""" =!= ETag("938fz3f83z3z38z", weak = false)
       """ETag: W/"938fz3f83z3z38z"""" =!= ETag("938fz3f83z3z38z", weak = true)
@@ -624,6 +954,16 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
     "Expect" in {
       "Expect: 100-continue" =!= Expect.`100-continue`
+    }
+
+    "retain an unsupported Expect extension as a raw header with a diagnostic" in {
+      val value = "example-extension=ready"
+      HttpHeader.parse("Expect", value) match {
+        case HttpHeader.ParsingResult.Ok(header: RawHeader, error :: Nil) =>
+          header shouldBe RawHeader("Expect", value)
+          error.summary should startWith("Illegal HTTP header 'Expect'")
+        case other => fail(s"Expected a raw Expect field with one diagnostic, got $other")
+      }
     }
 
     "Expires" in {
@@ -686,6 +1026,8 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     "If-Range" in {
       """If-Range: "abcdefg"""" =!= `If-Range`(Left(EntityTag("abcdefg")))
       """If-Range: Wed, 13 Jul 2011 08:12:31 GMT""" =!= `If-Range`(Right(DateTime(2011, 7, 13, 8, 12, 31)))
+      "If-Range: Sun Nov  6 08:49:37 1994" =!=
+        `If-Range`(Right(DateTime(1994, 11, 6, 8, 49, 37))).renderedTo("Sun, 06 Nov 1994 08:49:37 GMT")
     }
 
     "If-Unmodified-Since" in {
@@ -696,6 +1038,33 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Last-Modified: Wed, 13 Jul 2011 08:12:31 GMT" =!= `Last-Modified`(DateTime(2011, 7, 13, 8, 12, 31))
     }
 
+    "Location retains a fragment in a relative URI reference" in {
+      val fragment = "overview"
+      val value = s"/guide#$fragment"
+      val expected = Location(Uri(path = Uri.Path.Empty / "guide", fragment = Some(fragment)))
+      s"Location: $value" =!= expected.renderedTo(value)
+
+      val javaHeader = pekko.http.javadsl.model.HttpHeader.parse("Location", value)
+      javaHeader shouldBe expected
+      val javaUri = javaHeader.asInstanceOf[pekko.http.javadsl.model.headers.Location].getUri()
+      javaUri.fragment() shouldBe java.util.Optional.of(fragment)
+      javaHeader.value() shouldBe value
+    }
+
+    "Location distinguishes absent and explicitly empty fragments" in {
+      Seq(
+        ("/guide", None, java.util.Optional.empty[String]()),
+        ("/guide#", Some(""), java.util.Optional.of(""))).foreach {
+        case (value, fragment, javaFragment) =>
+          val expected = Location(Uri(path = Uri.Path.Empty / "guide", fragment = fragment))
+          withClue(s"Location: $value: ") {
+            HttpHeader.parse("Location", value) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+            val javaHeader = pekko.http.javadsl.model.HttpHeader.parse("Location", value)
+            javaHeader.asInstanceOf[pekko.http.javadsl.model.headers.Location].getUri().fragment() shouldBe javaFragment
+          }
+      }
+    }
+
     "Location" in {
       "Location: https://spray.io/secure" =!= Location(Uri("https://spray.io/secure"))
       "Location: /en-us/default.aspx" =!= Location(Uri("/en-us/default.aspx"))
@@ -704,6 +1073,42 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Location: https://spray.io/ sec" =!= ErrorInfo(
         "Illegal HTTP header 'Location': Invalid input ' ', " +
         "expected segment, '/', '?', '#' or 'EOI' (line 1, column 18)", "https://spray.io/ sec\n                 ^")
+    }
+
+    "Link anchor accepts quoted and token URI references" in {
+      val quoted = """</page>; anchor="chapter"; rel=next"""
+      val bare = "</page>; anchor=chapter; rel=next"
+      val expected = Link(Uri("/page"), LinkParams.anchor(Uri("chapter")), LinkParams.next)
+
+      Seq(quoted, bare).foreach { value =>
+        s"Link: $value" =!= expected.renderedTo(quoted)
+        val parsed = pekko.http.javadsl.model.HttpHeader.parse("Link", value)
+        parsed shouldBe expected
+        parsed.value shouldBe quoted
+      }
+    }
+
+    "Link standard parameter names are case-insensitive" in {
+      val encodedTitle = "UTF-8'fr'Caf%C3%A9%20du%20coin"
+      val value = """</page>; REL=prev; Anchor="/contents"; Rev=chapter; HREFLANG=de-DE; """ +
+        s"""Media=print; TITLE="Cafe du coin"; Title*=$encodedTitle; TYPE=application/json"""
+      val rendered = """</page>; rel=prev; anchor="/contents"; rev=chapter; hreflang=de-DE; """ +
+        s"""media=print; title="Cafe du coin"; title*=$encodedTitle; type=application/json"""
+      val expected = Link(Uri("/page"), LinkParams.prev, LinkParams.anchor(Uri("/contents")), LinkParams.rev("chapter"),
+        LinkParams.hreflang(Language("de", "DE")), LinkParams.media("print"), LinkParams.title("Cafe du coin"),
+        LinkParams.`title*`(encodedTitle), LinkParams.`type`(`application/json`))
+
+      s"Link: $rendered" =!= expected
+      s"Link: $value" =!= expected.renderedTo(rendered)
+    }
+
+    "Link standard hreflang accepts quoted language tags" in {
+      val value = """</page>; rel=alternate; hreflang=de-DE; hreflang="es-419"; hreflang="sr-Latn-RS""""
+      val rendered = "</page>; rel=alternate; hreflang=de-DE; hreflang=es-419; hreflang=sr-Latn-RS"
+      val expected = Link(Uri("/page"), LinkParams.rel("alternate"), LinkParams.hreflang(Language("de", "DE")),
+        LinkParams.hreflang(Language("es", "419")), LinkParams.hreflang(Language("sr", "Latn", "RS")))
+
+      s"Link: $value" =!= expected.renderedTo(rendered)
     }
 
     "Link" in {
@@ -725,7 +1130,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         Link(Uri("/"), LinkParams.`type`(`application/json`.withParams(Map("foo" -> "bar")))).renderedTo(
           """</>; type="application/json; foo=bar"""")
 
-      /* RFC 5988 examples */
+      /* Link header field examples from RFC 8288 section 3.5. */
       """Link: <http://example.com/TheBook/chapter2>; rel="previous"; title="previous chapter"""" =!=
         Link(Uri("http://example.com/TheBook/chapter2"), LinkParams.rel("previous"),
           LinkParams.title("previous chapter"))
@@ -738,7 +1143,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         Uri("http://example.org/"),
         LinkParams.rel("start http://example.net/relation/other"))
 
-      // only one 'rel=' is allowed, http://tools.ietf.org/html/rfc5988#section-5.3 requires any subsequent ones to be skipped
+      // RFC 8288 section 3.3 requires parsers to ignore any rel parameters after the first.
       "Link: </>; rel=prev; rel=next" =!=> "</>; rel=prev"
 
       // make sure we still parse unquoted rel uri
@@ -803,6 +1208,27 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "TE: someextension" =!= TE(TransferEncodings.Extension("someextension"))
     }
 
+    "TE preserves modeled weights for built-in transfer codings" in {
+      val gzip = TransferEncodings.Extension("gzip", Map("q" -> "0"))
+      val deflate = TransferEncodings.Extension("deflate", Map("q" -> "0.125"))
+      val compress = TransferEncodings.Extension("compress", Map("q" -> "1.000"))
+      "TE: gzip; q=0, DEFLATE; Q=0.125, compress; q=1.000, trailers" =!=
+        TE(gzip, deflate, compress, TransferEncodings.trailers)
+          .renderedTo("gzip; q=0, deflate; q=0.125, compress; q=1.000, trailers")
+      "TE: trailers, deflate;q=0.125, gzip" =!=
+        TE(TransferEncodings.trailers, deflate, TransferEncodings.gzip).renderedTo("trailers, deflate; q=0.125, gzip")
+      "TE: gzip; q=1." =!= TE(TransferEncodings.Extension("gzip", Map("q" -> "1.")))
+
+      val HttpHeader.ParsingResult.Ok(header: TE, Nil) = HttpHeader.parse("TE", "DEFLATE; Q=0.125"): @unchecked
+      HttpHeader.parse("TE", header.value) shouldEqual HttpHeader.ParsingResult.Ok(header, Nil)
+
+      val javaHeader: pekko.http.javadsl.model.headers.TE = header
+      val coding = javaHeader.getAcceptableEncodings().iterator().next()
+      coding.name() shouldEqual "deflate"
+      coding.getParams().get("q") shouldEqual "0.125"
+      coding should not be (TransferEncodings.deflate)
+    }
+
     "Transfer-Encoding" in {
       "Transfer-Encoding: chunked" =!= `Transfer-Encoding`(TransferEncodings.chunked)
       "Transfer-Encoding: cHuNkEd" =!= `Transfer-Encoding`(TransferEncodings.chunked).renderedTo("chunked")
@@ -818,9 +1244,41 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Range: bytes=0-1, 2-3, -99" =!= Range(ByteRange(0, 1), ByteRange(2, 3), ByteRange.suffix(99))
     }
 
+    "Range range unit casing" in {
+      "Range: bYtEs=0-1" =!= Range(ByteRange(0, 1)).renderedTo("bytes=0-1")
+      // RFC 9110 verified erratum 7306 clarifies OWS after '='.
+      "Range: bytes= 0-1" =!= Range(ByteRange(0, 1)).renderedTo("bytes=0-1")
+    }
+
     "Sec-WebSocket-Accept" in {
       "Sec-WebSocket-Accept: ZGgwOTM0Z2owcmViamRvcGcK" =!= `Sec-WebSocket-Accept`("ZGgwOTM0Z2owcmViamRvcGcK")
     }
+    "retain the Sec-WebSocket-Extensions case-class API" in {
+      val extensions = Vector(WebSocketExtension("permessage-deflate"))
+      val original = new `Sec-WebSocket-Extensions`(extensions)
+      val `Sec-WebSocket-Extensions`(extracted) = original.copy()
+      extracted shouldEqual extensions
+      original.productArity shouldEqual 1
+      original.copy(extensions = Vector(WebSocketExtension("x-custom"))) shouldEqual
+      `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("x-custom")))
+    }
+
+    "carry parser metadata without changing Sec-WebSocket-Extensions value semantics" in {
+      val extensions = Vector(WebSocketExtension("permessage-deflate"))
+      val ordinary = `Sec-WebSocket-Extensions`(extensions)
+      val marked = `Sec-WebSocket-Extensions`.fromParser(extensions, invalidPerMessageDeflateParameterSyntax = true)
+      val `Sec-WebSocket-Extensions`(extracted) = marked
+      ordinary.invalidPerMessageDeflateParameterSyntax shouldBe false
+      marked.invalidPerMessageDeflateParameterSyntax shouldBe true
+      marked.copy().invalidPerMessageDeflateParameterSyntax shouldBe true
+      extracted shouldEqual extensions
+      marked.productArity shouldEqual ordinary.productArity
+      marked shouldEqual ordinary
+      ordinary shouldEqual marked
+      marked.hashCode shouldEqual ordinary.hashCode
+      marked.value shouldEqual ordinary.value
+    }
+
     "Sec-WebSocket-Extensions" in {
       "Sec-WebSocket-Extensions: abc" =!=
         `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("abc")))
@@ -832,12 +1290,15 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Sec-WebSocket-Extensions: abc; param=\",xyz\", def" =!=
         `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("abc", Map("param" -> ",xyz")), WebSocketExtension("def")))
 
-      // real examples from https://tools.ietf.org/html/draft-ietf-hybi-permessage-compression-19
+      // Extension offer examples: https://www.rfc-editor.org/rfc/rfc7692.html#section-7.1.3
       "Sec-WebSocket-Extensions: permessage-deflate" =!=
         `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("permessage-deflate")))
       "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits; server_max_window_bits=10" =!=
         `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("permessage-deflate",
           Map("client_max_window_bits" -> "", "server_max_window_bits" -> "10"))))
+      "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=\"10\"" =!=
+        `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("permessage-deflate",
+          Map("server_max_window_bits" -> "10")))).renderedTo("permessage-deflate; server_max_window_bits=10")
       "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits; server_max_window_bits=10, permessage-deflate; client_max_window_bits" =!=
         `Sec-WebSocket-Extensions`(Vector(
           WebSocketExtension("permessage-deflate",

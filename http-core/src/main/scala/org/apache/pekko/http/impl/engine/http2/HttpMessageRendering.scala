@@ -44,11 +44,13 @@ private[http2] class ResponseRendering(settings: ServerSettings, val log: Loggin
 
   protected override def initialHeaderPairs(response: HttpResponse): VectorBuilder[(String, String)] = {
     val headerPairs = new VectorBuilder[(String, String)]()
-    // From https://tools.ietf.org/html/rfc7540#section-8.1.2.4:
-    //   HTTP/2 does not define a way to carry the version or reason phrase
-    //   that is included in an HTTP/1.1 status line.
+    // HTTP/2 carries only the status code in :status; the protocol version is implicit.
+    // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.2
     headerPairs += ":status" -> response.status.intValue.toString
   }
+
+  override protected def endStreamOnEmptyEntity(response: HttpResponse, hasTrailers: Boolean): Boolean =
+    !response.status.allowsEntity || !hasTrailers
 
   override lazy val peerIdHeader: Option[(String, String)] = settings.serverHeader.map(h => h.lowercaseName -> h.value)
 
@@ -68,6 +70,7 @@ private[http2] class RequestRendering(
     connectionScheme: String = "", connectionAuthority: Uri.Authority = Uri.Authority.Empty)
     extends MessageRendering[HttpRequest] {
 
+  private val sendAsteriskOptions = settings.http2Settings.sendAsteriskOptions
   private val streamId = new AtomicInteger(1)
   protected override def nextStreamId(r: HttpRequest): Int = streamId.getAndAdd(2)
 
@@ -82,19 +85,29 @@ private[http2] class RequestRendering(
     // percent-decodes path segments when parsing and re-encodes them with a keep-set that leaves sub-delims raw, so
     // it cannot round-trip an encoded pchar (`%2B` renders as `+`). Callers that must reproduce the target
     // byte-for-byte -- AWS SigV4 signs the encoded path, for instance -- pass it through this header.
-    headerPairs += ":path" -> rawRequestTarget(request).getOrElse(
-      request.uri.toHttpRequestTargetOriginForm.toString)
+    headerPairs += ":path" -> rawRequestTarget(request).getOrElse {
+      val uri = request.uri
+      // RFC 9113 section 8.3.1 and erratum 9175: a query, even if empty, keeps the resource target.
+      if (sendAsteriskOptions && request.method.value == HttpMethods.OPTIONS.value && uri.path.isEmpty &&
+        uri.rawQueryString.isEmpty && (uri.scheme == "http" || uri.scheme == "https") && !uri.authority.host.isEmpty)
+        "*"
+      else uri.toHttpRequestTargetOriginForm.toString
+    }
     headerPairs
   }
 
-  // a `Host` header names the authority of a relative URI, as it does in HTTP/1.1, ahead of the connection's
-  private def authority(request: HttpRequest): String =
-    if (!request.uri.authority.isEmpty) request.uri.authority.toString
-    else
-      request.header[Host] match {
-        case Some(host) if !host.isEmpty => Uri.Authority(host.host, host.port).toString
-        case _                           => connectionAuthority.toString
-      }
+  private def authority(request: HttpRequest): String = {
+    val uriAuthority = request.uri.authority
+    val effectiveAuthority =
+      if (uriAuthority.nonEmpty) uriAuthority
+      else
+        // A Host header names the authority of a relative URI ahead of the connection's authority.
+        request.header[Host] match {
+          case Some(host) if !host.isEmpty => Uri.Authority(host.host, host.port)
+          case _                           => connectionAuthority
+        }
+    HttpMessageRendering.renderRequestAuthority(effectiveAuthority)
+  }
 
   // `Raw-Request-URI` is a SyntheticHeader, so it is already excluded from the rendered header block by the
   // `renderInRequests` filter and is only consumed here. As in HTTP/1.1, the value is taken as given; the header
@@ -102,6 +115,10 @@ private[http2] class RequestRendering(
   // the `:path` field for. Whether it is a well-formed origin-form target is still the caller's responsibility.
   private def rawRequestTarget(request: HttpRequest): Option[String] =
     request.headers.collectFirst { case `Raw-Request-URI`(rawUri) => rawUri }
+
+  // RFC 9110 section 8.6: match HTTP/1.1 by synthesizing zero only when the method anticipates content.
+  protected override def contentLengthAllowed(request: HttpRequest): Boolean =
+    request.method.requestEntityAcceptance == RequestEntityAcceptance.Expected || !request.entity.isKnownEmpty
 
   override lazy val peerIdHeader: Option[(String, String)] =
     settings.userAgentHeader.map(h => h.lowercaseName -> h.value)
@@ -120,10 +137,11 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
   protected def dateHeaderRendering: DateHeaderRendering
 
   /**
-   * Whether a `content-length` may be rendered for this message. Always true for requests, where the length simply
-   * describes the request body.
+   * Whether to add an entity-derived `content-length` to this message.
    */
   protected def contentLengthAllowed(r: R): Boolean = true
+
+  protected def endStreamOnEmptyEntity(r: R, hasTrailers: Boolean): Boolean = true
 
   def apply(r: R): Http2SubStream = {
     val headerPairs = initialHeaderPairs(r)
@@ -134,7 +152,6 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
       shouldRenderAutoHeaders = true, isTrailer = false, dateHeaderRendering)
 
     val streamId = nextStreamId(r)
-    val headersFrame = ParsedHeadersFrame(streamId, endStream = r.entity.isKnownEmpty, headerPairs.result(), None, None)
     val trailingHeadersFrame =
       r.attribute(AttributeKeys.trailer) match {
         case Some(trailer) if trailer.headers.nonEmpty =>
@@ -148,6 +165,9 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
         case _ => OptionVal.None
       }
 
+    val endStream = r.entity.isKnownEmpty && endStreamOnEmptyEntity(r,
+      trailingHeadersFrame.isDefined && trailingHeadersFrame.get.keyValuePairs.nonEmpty)
+    val headersFrame = ParsedHeadersFrame(streamId, endStream, headerPairs.result(), None, None)
     Http2SubStream(r.entity, headersFrame, trailingHeadersFrame,
       r.attributes.filter(_._2.isInstanceOf[RequestResponseAssociation]))
   }
@@ -156,6 +176,11 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
 /** INTERNAL API */
 @InternalApi
 private[http2] object HttpMessageRendering {
+
+  // RFC 9113 Section 8.3.1 excludes userinfo from the HTTP(S) :authority field.
+  def renderRequestAuthority(authority: Uri.Authority): String =
+    if (authority.userinfo.isEmpty) authority.toString
+    else authority.copy(userinfo = "").toString
 
   // One policy for initial fields and both streamed and attribute-supplied trailers.
   def allowsHeader(header: HttpHeader, isServer: Boolean, isTrailer: Boolean,
@@ -166,10 +191,21 @@ private[http2] object HttpMessageRendering {
       false
     }
     header.lowercaseName match {
+      // The modeled Content-Location field only opts into initial request headers.
+      case "content-location"
+          if !isServer && isTrailer && header.isInstanceOf[pekko.http.scaladsl.model.headers.`Content-Location`] =>
+        false
+
       case "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => suppress()
       case "te"                                                                               =>
         if (!isServer && !isTrailer && header.value.trim.equalsIgnoreCase("trailers")) true
         else suppress()
+      // The modeled Accept field only opts into initial response headers.
+      case "accept" if isServer && isTrailer && header.isInstanceOf[pekko.http.scaladsl.model.headers.Accept] => false
+      // The modeled Accept-Encoding field also opts into initial response headers only.
+      case "accept-encoding"
+          if isServer && isTrailer && header.isInstanceOf[pekko.http.scaladsl.model.headers.`Accept-Encoding`] =>
+        false
       case _ => true
     }
   }
@@ -218,6 +254,7 @@ private[http2] object HttpMessageRendering {
 
     val it = headersSeq.iterator
     var peerIdSeen, dateSeen = false
+    var lastModified: DateTime = null
     def addHeader(h: HttpHeader): Unit = headerPairs += h.lowercaseName -> h.value
 
     while (it.hasNext) {
@@ -240,6 +277,10 @@ private[http2] object HttpMessageRendering {
             case x: Date if isServer =>
               addHeader(x)
               dateSeen = true
+
+            case x: `Last-Modified` if isServer && shouldRenderAutoHeaders =>
+              addHeader(x)
+              if (lastModified eq null) lastModified = x.date
 
             case x: CustomHeader =>
               addHeader(x)
@@ -265,7 +306,7 @@ private[http2] object HttpMessageRendering {
     }
 
     if (shouldRenderAutoHeaders && !dateSeen && isServer) {
-      headerPairs += dateHeaderRendering.renderHeaderPair()
+      headerPairs += DateHeaderRendering.forLastModified(dateHeaderRendering, lastModified).renderHeaderPair()
     }
 
     if (shouldRenderAutoHeaders && !peerIdSeen) {

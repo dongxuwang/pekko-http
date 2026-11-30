@@ -15,18 +15,23 @@ package org.apache.pekko.http.javadsl.server.directives;
 
 import static org.apache.pekko.http.javadsl.server.Directives.*;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
+import java.util.zip.GZIPOutputStream;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.http.javadsl.coding.Coder;
 import org.apache.pekko.http.javadsl.coding.FlowCoder;
+import org.apache.pekko.http.javadsl.model.HttpHeader;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.javadsl.model.headers.AcceptEncoding;
 import org.apache.pekko.http.javadsl.model.headers.ContentEncoding;
+import org.apache.pekko.http.javadsl.model.headers.HttpEncodingRanges;
 import org.apache.pekko.http.javadsl.model.headers.HttpEncodings;
 import org.apache.pekko.http.javadsl.testkit.*;
 import org.apache.pekko.stream.javadsl.Compression;
@@ -37,6 +42,32 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 public class CodingDirectivesTest extends JUnitJupiterRouteTest {
+
+  @Test
+  public void testResponseEncodingAcceptedForImplicitIdentity() {
+    TestRoute route =
+        testRoute(responseEncodingAccepted(HttpEncodings.IDENTITY, () -> complete("content")));
+
+    route
+        .run(HttpRequest.GET("/").addHeader(AcceptEncoding.create(HttpEncodings.GZIP)))
+        .assertStatusCode(200)
+        .assertEntity("content");
+    for (AcceptEncoding excluded :
+        List.of(
+            AcceptEncoding.create(
+                HttpEncodings.IDENTITY.toRange().withQValue(0f), HttpEncodingRanges.ALL),
+            AcceptEncoding.create(HttpEncodingRanges.ALL.withQValue(0f)))) {
+      route.run(HttpRequest.GET("/").addHeader(excluded)).assertStatusCode(406);
+    }
+    route
+        .run(
+            HttpRequest.GET("/")
+                .addHeader(
+                    AcceptEncoding.create(
+                        HttpEncodingRanges.ALL.withQValue(0f), HttpEncodings.IDENTITY.toRange())))
+        .assertStatusCode(200)
+        .assertEntity("content");
+  }
 
   @Test
   public void testAutomaticEncodingWhenNoEncodingRequested() throws Exception {
@@ -118,7 +149,10 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
             .withEntity(compressedDeflate);
     route
         .run(deflateRequest)
-        .assertStatusCode(400)
+        .assertStatusCode(415)
+        .assertHeaderExists(
+            AcceptEncoding.create(
+                HttpEncodings.GZIP.toRange(), HttpEncodings.IDENTITY.toRange().withQValue(0f)))
         .assertEntity("The request's Content-Encoding is not supported. Expected:\ngzip");
   }
 
@@ -179,6 +213,34 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
   }
 
   @Test
+  public void testDecodeResponseWithGzipAlias() throws Exception {
+    String content = "gzip representation";
+    ByteArrayOutputStream compressed = new ByteArrayOutputStream();
+    try (GZIPOutputStream gzip = new GZIPOutputStream(compressed)) {
+      gzip.write(content.getBytes(StandardCharsets.UTF_8));
+    }
+    HttpHeader alias = HttpHeader.parse("Content-Encoding", "X-GZip");
+    Assertions.assertInstanceOf(ContentEncoding.class, alias);
+    HttpResponse response =
+        HttpResponse.create()
+            .addHeader(alias)
+            .withEntity(ByteString.fromArray(compressed.toByteArray()));
+
+    Assertions.assertSame(response, Coder.decodeResponse(response, Coder.Deflate));
+    HttpResponse decoded = Coder.decodeResponse(response);
+    Assertions.assertTrue(decoded.getHeader(ContentEncoding.class).isEmpty());
+    Assertions.assertEquals(
+        content,
+        decoded
+            .entity()
+            .toStrict(3000, materializer())
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS)
+            .getData()
+            .utf8String());
+  }
+
+  @Test
   public void testDecodeResponseWithMatchingCoder() throws Exception {
     for (Coder coder : List.of(Coder.Zstd, Coder.Gzip, Coder.Deflate)) {
       HttpResponse encoded = coder.encodeMessage(HttpResponse.create().withEntity("tester"));
@@ -196,6 +258,44 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
               .getData()
               .utf8String());
     }
+  }
+
+  @Test
+  public void testExplicitResponseDecoderKeepsInnerCoding() throws Exception {
+    ByteString inner = compress("two-layer response", Compression.gzip());
+    ByteString outer =
+        Source.single(inner)
+            .via(Compression.deflate())
+            .runFold(ByteString.emptyByteString(), ByteString::concat, materializer())
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+    HttpResponse response =
+        HttpResponse.create()
+            .withEntity(outer)
+            .withHeaders(
+                List.of(
+                    ContentEncoding.create(HttpEncodings.GZIP),
+                    ContentEncoding.create(HttpEncodings.DEFLATE)));
+
+    Assertions.assertSame(response, Coder.Gzip.decodeMessage(response));
+    Assertions.assertSame(response, Coder.decodeResponse(response));
+
+    HttpResponse partiallyDecoded = Coder.Deflate.decodeMessage(response);
+    Assertions.assertEquals(
+        ContentEncoding.create(HttpEncodings.GZIP),
+        partiallyDecoded.getHeader(ContentEncoding.class).orElseThrow());
+
+    HttpResponse decoded = Coder.Gzip.decodeMessage(partiallyDecoded);
+    Assertions.assertTrue(decoded.getHeader(ContentEncoding.class).isEmpty());
+    Assertions.assertEquals(
+        "two-layer response",
+        decoded
+            .entity()
+            .toStrict(3000, materializer())
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS)
+            .getData()
+            .utf8String());
   }
 
   @Test

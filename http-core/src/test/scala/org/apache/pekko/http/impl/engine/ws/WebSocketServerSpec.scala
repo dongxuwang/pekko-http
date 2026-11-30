@@ -25,7 +25,7 @@ import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.javadsl.model.ws.{ Message => JavaMessage, TextMessage => JavaTextMessage }
 import pekko.http.scaladsl.model.HttpHeader
-import pekko.http.scaladsl.model.headers.{ `Sec-WebSocket-Extensions`, `Sec-WebSocket-Protocol` }
+import pekko.http.scaladsl.model.headers.{ `Sec-WebSocket-Extensions`, `Sec-WebSocket-Protocol`, WebSocketExtension }
 import pekko.http.scaladsl.model.ws._
 import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
 import pekko.stream.Materializer
@@ -89,6 +89,36 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           }
         }
       }
+      "accept a mixed-case upgrade token in a Connection list" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            sendWebSocketRequest("", connection = "keep-alive, UpGrAdE")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+
+            val text = ByteString("hello")
+            sendWSFrame(Protocol.Opcode.Text, text, fin = true, mask = true)
+            expectWSFrame(Protocol.Opcode.Text, text, fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
       "when user handler instantly tries to send messages" in Utils.assertAllStagesStopped {
         new TestSetup {
           send(
@@ -132,6 +162,57 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
           closeNetworkInput()
           expectNetworkClose()
+        }
+      }
+      val openingHeaderCases = List(
+        "with mixed-case and reordered opening header names" ->
+        """GET /chat HTTP/1.1
+          |sEc-WeBsOcKeT-vErSiOn: 13
+          |cOnNeCtIoN: Upgrade
+          |sEc-WeBsOcKeT-kEy: dGhlIHNhbXBsZSBub25jZQ==
+          |hOsT: server.example.com
+          |oRiGiN: http://example.com
+          |uPgRaDe: websocket
+          |
+          |""",
+        "with a mixed-case websocket protocol name in Upgrade" ->
+        """GET /chat HTTP/1.1
+          |Host: server.example.com
+          |Upgrade: wEbSoCkEt
+          |Connection: Upgrade
+          |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+          |Origin: http://example.com
+          |Sec-WebSocket-Version: 13
+          |
+          |""")
+      for ((description, openingRequest) <- openingHeaderCases) {
+        description in Utils.assertAllStagesStopped {
+          new TestSetup {
+            try {
+              send(openingRequest)
+              val upgrade = expectRequest().attribute(webSocketUpgrade).get
+              responses.sendNext(upgrade.handleMessages(Flow[Message]))
+              expectResponseWithWipedDate(
+                """HTTP/1.1 101 Switching Protocols
+                  |Upgrade: websocket
+                  |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                  |Server: pekko-http/test
+                  |Date: XXXX
+                  |Connection: upgrade
+                  |
+                  |""")
+
+              val message = ByteString("hello")
+              sendWSFrame(Protocol.Opcode.Text, message, fin = true, mask = true)
+              expectWSFrame(Protocol.Opcode.Text, message, fin = true)
+              sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+              expectWSCloseFrame(Protocol.CloseCodes.Regular)
+            } finally {
+              closeNetworkInput()
+              responses.sendComplete()
+              netOut.cancel()
+            }
+          }
         }
       }
       "for echoing user handler" in Utils.assertAllStagesStopped {
@@ -181,6 +262,44 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
 
           closeNetworkInput()
           expectNetworkClose()
+        }
+      }
+      "for an absolute request target" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            send(
+              """GET http://server.example.com/echo?topic=scala HTTP/1.1
+                |Host: server.example.com
+                |Upgrade: websocket
+                |Connection: Upgrade
+                |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+                |Sec-WebSocket-Version: 13
+                |
+                |""")
+
+            val request = expectRequest()
+            request.uri.path.toString shouldBe "/echo"
+            request.uri.query().get("topic") shouldBe Some("scala")
+            responses.sendNext(request.attribute(webSocketUpgrade).get.handleMessages(Flow[Message]))
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+
+            val text = ByteString("hello")
+            sendWSFrame(Protocol.Opcode.Text, text, fin = true, mask = true)
+            expectWSFrame(Protocol.Opcode.Text, text, fin = true)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
         }
       }
     }
@@ -288,6 +407,29 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
     }
     "prevent the selection of an unavailable subprotocol" in pending
     "support permessage-deflate compression" should {
+      "accept canonical client window sizes and use the configured size for a valueless offer" in {
+        val settings = WebSocketCompressionSettingsImpl.Disabled.copy(enabled = true, preferredClientWindowSize = 11)
+        val parameter = "client_max_window_bits"
+        val bareOffer = WebSocketExtension("permessage-deflate")
+        PerMessageDeflate.negotiate(List(bareOffer), settings).map(_.responseExtension) shouldBe Some(bareOffer)
+        for ((value, expected) <- (8 to 15).map(n => n.toString -> n.toString) :+ ("" -> "11")) {
+          val offer = WebSocketExtension("permessage-deflate", Map(parameter -> value))
+          PerMessageDeflate.negotiate(List(offer), settings).map(_.responseExtension.params) shouldBe
+          Some(Map(parameter -> expected))
+        }
+      }
+
+      "decline a non-canonical client window size and allow the next offer" in {
+        val settings = WebSocketCompressionSettingsImpl.Disabled.copy(enabled = true)
+        val parameter = "client_max_window_bits"
+        val fallback = WebSocketExtension("permessage-deflate", Map(parameter -> "12"))
+        for (value <- List("08", "09")) {
+          val offer = WebSocketExtension("permessage-deflate", Map(parameter -> value))
+          PerMessageDeflate.negotiate(List(offer), settings) shouldBe None
+          PerMessageDeflate.negotiate(List(offer, fallback), settings).map(_.responseExtension) shouldBe Some(fallback)
+        }
+      }
+
       "negotiate permessage-deflate when requested by the client" in Utils.assertAllStagesStopped {
         new TestSetup {
           sendWebSocketRequest("Sec-WebSocket-Extensions: permessage-deflate\r\n")
@@ -421,16 +563,34 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
 
       }
 
-      case class InboundCase(description: String, payload: () => ByteString, text: String)
+      case class InboundCase(
+          description: String,
+          payload: () => ByteString,
+          text: String,
+          alsoSplitTransport: Boolean = true)
       val inboundCases = List(
         InboundCase("single flush", () => deflatePerMessage(ByteString("compressed client message")),
           "compressed client message"),
         // RFC 7692 section 7.2.3.5: two data blocks with an empty block between them, in one message.
         InboundCase("multiple blocks in one frame",
-          () => ByteString(0xF2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xCA, 0xC9, 0xC9, 0x07, 0x00), "Hello"))
+          () => ByteString(0xF2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xCA, 0xC9, 0xC9, 0x07, 0x00), "Hello"),
+        // RFC 7692 section 7.2.3.3: a nonempty DEFLATE stored block, with RSV1 still set on the frame.
+        InboundCase("nonempty stored block",
+          () => ByteString(0x00, 0x05, 0x00, 0xFA, 0xFF, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x00), "Hello"),
+        // An independently encoded dynamic Huffman block (RFC 1951 section 3.2.7).
+        InboundCase("dynamic Huffman block",
+          () =>
+            ByteString.fromArray(java.util.Base64.getDecoder.decode(
+              "HMnRCcAwCAXAVd4EmSYLSLGNEJ8hSudv6OdxfSj0VRof1BYjrnBNGCtQJ7OkLNjQD6b4SuQwKoL/ryl1x/b2AQ==")),
+          "The evening train comes into the station. The lamps shine on the platform.",
+          alsoSplitTransport = false),
+        // RFC 7692 section 7.2.3.4: a final DEFLATE block followed by the trailing empty-block header.
+        InboundCase("final DEFLATE block",
+          () => ByteString(0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x00), "Hello", alsoSplitTransport = false))
       for {
         inbound <- inboundCases
         twoNetworkChunks <- Seq(false, true)
+        if !twoNetworkChunks || inbound.alsoSplitTransport
       } {
         // keep the original name for the original case
         val suffix =
@@ -457,7 +617,7 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
               |
               |""")
 
-            // two network chunks split the RFC vector inside its empty stored block
+            // The two-chunk variant splits transport data, not WebSocket fragmentation.
             if (twoNetworkChunks)
               sendWSFrameInTwoNetworkChunks(Protocol.Opcode.Text, inbound.payload(), fin = true, mask = true,
                 rsv1 = true)
@@ -1434,6 +1594,16 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         }
       }
 
+      "keep permessage-deflate when the client no-context hint is ignored" in {
+        val settings = WebSocketCompressionSettingsImpl.Disabled.copy(enabled = true)
+        val offer = WebSocketExtension("permessage-deflate", Map("client_no_context_takeover" -> ""))
+        val negotiated =
+          PerMessageDeflate.negotiate(List(offer), settings).getOrElse(fail("expected permessage-deflate negotiation"))
+
+        negotiated.responseExtension shouldBe WebSocketExtension("permessage-deflate")
+        negotiated.clientNoContextTakeover shouldBe false
+      }
+
       "not negotiate client_no_context_takeover when it was not requested by the client" in
       Utils.assertAllStagesStopped {
         new TestSetup {
@@ -2085,12 +2255,12 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
     def expectBytes(length: Int): ByteString = netOut.expectBytes(length)
     def expectBytes(bytes: ByteString): Unit = netOut.expectBytes(bytes)
 
-    def sendWebSocketRequest(extraHeader: String): Unit =
+    def sendWebSocketRequest(extraHeader: String, connection: String = "Upgrade"): Unit =
       send(
         s"""GET /chat HTTP/1.1
            |Host: server.example.com
            |Upgrade: websocket
-           |Connection: Upgrade
+           |Connection: $connection
            |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
            |Origin: http://example.com
            |Sec-WebSocket-Version: 13

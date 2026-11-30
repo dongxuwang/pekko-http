@@ -14,9 +14,11 @@
 package org.apache.pekko.http.javadsl.settings
 
 import java.time.Duration
+import java.util.Optional
 
 import scala.concurrent.duration.DurationLong
 import scala.jdk.CollectionConverters._
+import scala.jdk.OptionConverters._
 
 import org.apache.pekko
 import pekko.annotation.DoNotInherit
@@ -29,6 +31,39 @@ import com.typesafe.config.Config
 trait Http2ServerSettings {
   self: scaladsl.settings.Http2ServerSettings
     with pekko.http.scaladsl.settings.Http2ServerSettings.Http2ServerSettingsImpl =>
+
+  /**
+   * Whether the HTTP/2 server exposes server-wide OPTIONS requests to the application.
+   *
+   * @since 2.1.0
+   */
+  def getAcceptAsteriskOptions: Boolean = acceptAsteriskOptions
+
+  /**
+   * Configure whether the HTTP/2 server exposes server-wide OPTIONS requests. Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  def withAcceptAsteriskOptions(enabled: Boolean): Http2ServerSettings =
+    (self: scaladsl.settings.Http2ServerSettings).withAcceptAsteriskOptions(enabled)
+
+  /**
+   * Returns the effective outbound HPACK indexing policy, including a policy derived from configured header names.
+   * If neither a policy nor header names are configured, returns an empty Optional.
+   *
+   * @since 2.1.0
+   */
+  def getHpackIndexingPolicy: Optional[HpackIndexingPolicy] =
+    self.hpackPolicyOptions.map(_.policy).toJava
+
+  /**
+   * Sets the outbound HPACK indexing policy, replacing the configured header-name list or a previously supplied policy.
+   *
+   * @since 2.1.0
+   */
+  def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ServerSettings =
+    (self: scaladsl.settings.Http2ServerSettings).withHpackIndexingPolicy(policy)
+
   def getRequestEntityChunkSize: Int = requestEntityChunkSize
   def withRequestEntityChunkSize(newRequestEntityChunkSize: Int): Http2ServerSettings
 

@@ -13,11 +13,14 @@
 
 package org.apache.pekko.http.scaladsl.unmarshalling
 
+import java.security.SecureRandom
+
 import scala.concurrent.{ Await, ExecutionContext, Future }
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.http.impl.util._
+import pekko.http.scaladsl.marshalling.{ Marshal, MultipartMarshallers }
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.settings.ParserSettings
 import pekko.http.scaladsl.model.MediaTypes._
@@ -451,6 +454,17 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
     }
 
     "multipartFormDataUnmarshaller should correctly unmarshal 'multipart/form-data' content" should {
+      "accept a mixed-case boundary parameter name without changing its value" in {
+        val boundary = "Example-Boundary-aB"
+        val part = Multipart.FormData.BodyPart.Strict("note", HttpEntity(ContentTypes.`text/plain(UTF-8)`, "hello"))
+        val form = Multipart.FormData.Strict(Seq(part))
+        val contentType = ContentType.parse(s"multipart/form-data; Boundary=$boundary")
+          .getOrElse(fail("Expected a valid multipart Content-Type"))
+        val entity = HttpEntity(contentType, form.toEntity(boundary).data)
+
+        Unmarshal(entity).to[Multipart.FormData] should haveParts(part)
+      }
+
       for ((entityName, buildEntity) <- entityBuilders) {
         s"part media parameters and quoted charset after a preceding part ($entityName)" in {
           val content = """--params
@@ -514,6 +528,19 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
             }
           }
         }
+      }
+
+      "round-trip a filename with consecutive ASCII spaces in strict and streamed form data" in {
+        val filename = "sample  report.txt"
+        val part = Multipart.FormData.BodyPart.Strict("upload",
+          HttpEntity(`application/octet-stream`, ByteString("data")), Map("filename" -> filename))
+        val boundary = "filename-spaces"
+        val strict = Multipart.FormData.Strict(Seq(part)).toEntity(boundary)
+        val streamed = Multipart.FormData(Source.single(part)).toEntity(boundary)
+
+        strict.data.utf8String should include(s"""filename="$filename"""")
+        Unmarshal(strict).to[Multipart.FormData] should haveParts(part)
+        Unmarshal(streamed).to[Multipart.FormData] should haveParts(part)
       }
 
       "with a percent-encoded filename, exposed raw and decoded on request" in {
@@ -668,6 +695,35 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
 
 class MultipartUnmarshallersSpecCRLF extends MultipartUnmarshallersSpec {
   override def lineFeed = "\r\n"
+
+  "Default multipart boundary generation" should {
+    "reuse a secure random source across marshallers" in {
+      class InspectableMarshallers extends MultipartMarshallers {
+        def boundaryRandom: java.util.Random = multipartBoundaryRandom
+      }
+      val random = new InspectableMarshallers().boundaryRandom
+      random shouldBe a[SecureRandom]
+      (new InspectableMarshallers().boundaryRandom should be).theSameInstanceAs(random)
+    }
+
+    "round-trip the standard boundary format through direct entities and marshalling" in {
+      val part = Multipart.FormData.BodyPart.Strict("name", HttpEntity("value"))
+      val models = Seq[Multipart.FormData](
+        Multipart.FormData.Strict(Seq(part)),
+        Multipart.FormData(Source.single(part)))
+
+      for (model <- models) {
+        val marshalled = Marshal(model)
+          .to[RequestEntity](MultipartMarshallers.multipartMarshaller[Multipart.FormData], ec)
+          .awaitResult(1.second.dilated)
+
+        for (entity <- Seq(model.toEntity, marshalled)) {
+          (entity.contentType.mediaType.params("boundary") should fullyMatch).regex("[A-Za-z0-9+-]{24}")
+          Unmarshal(entity).to[Multipart.FormData] should haveParts(part)
+        }
+      }
+    }
+  }
 }
 
 class MultipartUnmarshallersSpecLF extends MultipartUnmarshallersSpec {

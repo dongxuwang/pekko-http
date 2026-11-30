@@ -18,7 +18,9 @@ import scala.concurrent.duration.DurationInt
 import org.apache.pekko
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.Uri.apply
-import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
+import pekko.http.scaladsl.model.AttributeKeys.{ sslSession, webSocketUpgrade }
+import pekko.http.scaladsl.model.StatusCodes
+import pekko.http.scaladsl.model.headers.`Sec-WebSocket-Extensions`
 import pekko.http.scaladsl.model.ws._
 import pekko.stream._
 import pekko.stream.scaladsl._
@@ -27,9 +29,11 @@ import pekko.stream.scaladsl.GraphDSL.Implicits._
 import org.scalatest.concurrent.Eventually
 
 import java.net.InetSocketAddress
+import javax.net.ssl.SSLSession
+import javax.security.auth.x500.X500Principal
 import pekko.Done
-import pekko.http.impl.util.PekkoSpecWithMaterializer
-import pekko.http.scaladsl.settings.ClientConnectionSettings
+import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
+import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
 import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.util.ByteString
 import pekko.stream.testkit.scaladsl.TestSink
@@ -140,6 +144,53 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       binding.unbind()
     }
 
+    "upgrade on a verified TLS connection and echo a message" in Utils.assertAllStagesStopped {
+      val hostname = "pekko.example.org"
+      val greeting = "hello over TLS"
+      // Exercise the HTTP/1.1 upgrade independently of the HTTP/2 ALPN fallback.
+      val serverSettings = ServerSettings(system)
+        .withEnableHttp2(false)
+        .mapParserSettings(_.withIncludeSslSessionAttribute(true))
+      val requestTls = Promise[Option[SSLSession]]()
+
+      val binding = Http().newServerAt("127.0.0.1", 0)
+        .withSettings(serverSettings)
+        .enableHttps(ExampleHttpContexts.exampleServerContext)
+        .bindSync { request =>
+          requestTls.trySuccess(request.attribute(sslSession).map(_.session))
+          request.attribute(webSocketUpgrade).get.handleMessages(Flow[Message], None)
+        }
+        .futureValue
+      try {
+        val clientSettings =
+          ClientConnectionSettings(system).withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        // Leave the client source open until the echo is observed.
+        val outgoing = Source.single[Message](TextMessage(greeting)).concatMat(Source.maybe[Message])(Keep.right)
+        val incoming = Flow[Message]
+          .mapAsync(1)(_.asTextMessage.asScala.toStrict(3.seconds.dilated))
+          .toMat(Sink.head[TextMessage.Strict])(Keep.right)
+        val (upgrade, (echo, finish)) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"wss://$hostname:${binding.localAddress.getPort}/"),
+          Flow.fromSinkAndSourceMat(incoming, outgoing)(Keep.both),
+          connectionContext = ExampleHttpContexts.exampleClientContext,
+          settings = clientSettings)
+
+        try {
+          val result = upgrade.futureValue
+          result shouldBe a[ValidUpgrade]
+          result.response.status should ===(StatusCodes.SwitchingProtocols)
+          val session = requestTls.future.futureValue.getOrElse(fail("Missing TLS session on the upgrade request"))
+          session.getProtocol should startWith("TLS")
+          session.getLocalPrincipal should ===(new X500Principal("CN=pekko.example.org,O=Apache Foundation"))
+          echo.futureValue.text should ===(greeting)
+        } finally {
+          finish.trySuccess(None)
+        }
+      } finally {
+        binding.unbind().futureValue
+      }
+    }
+
     "echo 100 elements and then shut down without error" in Utils.assertAllStagesStopped {
 
       val bindingFuture = Http().newServerAt("localhost", 0).bindSync {
@@ -160,6 +211,41 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
 
       binding.unbind()
+    }
+
+    "negotiate managed compression and echo a text message over a loopback connection" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val host = "127.0.0.1"
+      val serverSettings = ServerSettings("pekko.http.server.websocket.compression.enabled = on")
+      val clientSettings = ClientConnectionSettings("pekko.http.client.websocket.compression.max-allocation = 64")
+      val managedClient = clientSettings.withWebsocketSettings(
+        clientSettings.websocketSettings.withClientCompressionEnabled(true))
+      val bindingFuture = Http().newServerAt(host, 0).withSettings(serverSettings).bindSync {
+        _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message], None)
+      }
+      val binding = Await.result(bindingFuture, timeout)
+      try {
+        val message = TextMessage("loopback echo")
+        val incoming = Flow[Message]
+          .mapAsync(1) {
+            case text: TextMessage => text.toStrict(timeout)
+            case other             => fail(s"Expected a text echo, got $other")
+          }
+          .toMat(Sink.head)(Keep.right)
+        // Keep the outgoing side open until the echo has been consumed.
+        val outgoing = Source.single[Message](message).concat(Source.maybe[Message])
+        val client = Flow.fromSinkAndSourceCoupledMat(incoming, outgoing)(Keep.left)
+        val (upgrade, echo) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"ws://$host:${binding.localAddress.getPort}/echo"),
+          client,
+          settings = managedClient)
+
+        val result = Await.result(upgrade, timeout)
+        result shouldBe a[ValidUpgrade]
+        val extensions = result.response.header[`Sec-WebSocket-Extensions`]
+        extensions.map(_.extensions.map(_.name)) shouldBe Some(Seq("permessage-deflate"))
+        Await.result(echo, timeout) shouldBe message
+      } finally Await.result(binding.terminate(1.second.dilated), timeout)
     }
 
     "send back 100 elements and then terminate without error even when not ordinarily closed" in

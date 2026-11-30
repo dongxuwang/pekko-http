@@ -40,18 +40,21 @@ private[parser] trait ContentDispositionHeader { this: Parser with CommonRules w
   }
 
   def `disposition-type` = rule(
-    ignoreCase("inline") ~ OWS ~ push(ContentDispositionTypes.inline)
-    | ignoreCase("attachment") ~ OWS ~ push(ContentDispositionTypes.attachment)
-    | ignoreCase("form-data") ~ OWS ~ push(ContentDispositionTypes.`form-data`)
-    | `disp-ext-type` ~> (ContentDispositionTypes.Ext(_)))
+    ignoreCase("inline") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.inline)
+    | ignoreCase("attachment") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.attachment)
+    | ignoreCase("form-data") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.`form-data`)
+    | `disp-ext-type` ~>
+    (ContentDispositionTypes.Ext(_)))
 
   def `disp-ext-type` = rule { token }
 
   def `disposition-parm` = rule { (`filename-parm` | `disp-ext-parm`) ~> (_ -> _) }
 
+  // A complete extended filename may have SP or HTAB before the next parameter separator (RFC 6266 §4.1).
   def `filename-parm` = rule(
     ignoreCase("filename") ~ OWS ~ ws('=') ~ push("filename") ~ word
-    | ignoreCase("filename*") ~ OWS ~ ws('=') ~ push("filename*") ~ `ext-value`)
+    | ignoreCase("filename*") ~ OWS ~ ws('=') ~ push("filename*") ~ `ext-value` ~
+    optional(oneOrMore(CharacterClasses.WSP) ~ &(';')))
 
   def `disp-ext-parm` = rule(
     token ~ ws('=') ~ word
@@ -61,7 +64,7 @@ private[parser] trait ContentDispositionHeader { this: Parser with CommonRules w
     token ~> (s => test(s.endsWith('*')) ~ push(s))
   }
 
-  // https://tools.ietf.org/html/rfc5987#section-3.2.1
+  // https://www.rfc-editor.org/rfc/rfc8187.html#section-3.2.1
   def `ext-value` = rule {
     (charset ~ '\'' ~ optional(language) ~ '\'' ~ capture(`value-chars`)) ~> (decodeExtValue(_, _, _))
   }

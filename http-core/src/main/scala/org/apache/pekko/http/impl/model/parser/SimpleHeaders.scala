@@ -13,11 +13,13 @@
 
 package org.apache.pekko.http.impl.model.parser
 
-import org.parboiled2.Parser
+import org.parboiled2.CharPredicate.Digit
+import org.parboiled2.{ Parser, Rule1 }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.http.scaladsl.model.RemoteAddress
+import pekko.http.impl.model.parser.CharacterClasses.{ ALPHA, ALPHANUM }
+import pekko.http.scaladsl.model.{ HttpHeader, ParsingException, RemoteAddress, TransferEncoding, TransferEncodings }
 import pekko.http.scaladsl.model.headers._
 
 /**
@@ -29,11 +31,11 @@ import pekko.http.scaladsl.model.headers._
 private[parser] trait SimpleHeaders {
   this: Parser with CommonRules with CommonActions with IpAddressParsing =>
 
-  // http://tools.ietf.org/html/rfc7233#section-2.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-14.3
   def `accept-ranges` = rule {
-    ("none" ~ push(Nil) | listStart ~ oneOrMore(`range-unit`).separatedBy(listSep) ~ listEnd) ~ EOI ~>
-    (`Accept-Ranges`(
-      _))
+    (("none" | ignoreCase("none")) ~ !CharacterClasses.tchar ~ push(Nil)
+    | listStart ~ oneOrMore(`range-unit`).separatedBy(listSep) ~ listEnd) ~ EOI ~>
+    (`Accept-Ranges`(_))
   }
 
   // https://www.w3.org/TR/cors/#access-control-allow-credentials-response-header
@@ -77,42 +79,56 @@ private[parser] trait SimpleHeaders {
     httpMethodDef ~ EOI ~> (`Access-Control-Request-Method`(_))
   }
 
-  // http://tools.ietf.org/html/rfc7234#section-5.1
+  // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1
   def age = rule { `delta-seconds` ~ EOI ~> (Age(_)) }
 
-  // http://tools.ietf.org/html/rfc7231#section-7.4.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.1
   def allow = rule {
     listStart ~ zeroOrMore(httpMethodDef).separatedBy(listSep) ~ listEnd ~ EOI ~> (Allow(_))
   }
 
-  // http://tools.ietf.org/html/rfc7235#section-4.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.6.2
   def authorization = rule { credentials ~ EOI ~> (Authorization(_)) }
 
-  // http://tools.ietf.org/html/rfc7230#section-6.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1
   def connection = rule {
     listStart ~ oneOrMore(token).separatedBy(listSep) ~ listEnd ~ EOI ~> (Connection(_))
   }
 
-  // http://tools.ietf.org/html/rfc7231#section-3.1.2.2
-  // http://tools.ietf.org/html/rfc7231#appendix-D
-  def `content-encoding` = rule {
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4
+  def `content-encoding`: Rule1[HttpHeader] = rule(
     listStart ~ oneOrMore(token ~> (x => HttpEncodings.getForKeyCaseInsensitive(x).getOrElse(HttpEncoding.custom(x))))
       .separatedBy(listSep) ~ listEnd ~ EOI ~> (`Content-Encoding`(_))
+    // A received list can contain no codings, but the typed header represents at least one coding.
+    | capture(listEnd) ~ EOI ~> ((value: String) => RawHeader("content-encoding", value)))
+
+  // RFC 9110 sections 8.5 and 8.5.1: list of language tags, not language ranges.
+  def `content-language` = rule {
+    listStart ~ zeroOrMore(`content-language-tag`).separatedBy(listSep) ~ listEnd ~ EOI ~> (`Content-Language`(_))
   }
 
-  // http://tools.ietf.org/html/rfc7230#section-3.3.2
+  private def `content-language-tag`: Rule1[Language] = rule {
+    capture(oneOrMore(ALPHA)) ~ zeroOrMore('-' ~ capture(oneOrMore(ALPHANUM))) ~>
+    ((primary: String, subTags: Seq[String]) => Language(primary, subTags))
+  }
+
+  // Content-Length: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
   def `content-length` = rule {
-    longNumberCapped ~> (`Content-Length`(_)) ~ EOI
+    capture(oneOrMore(Digit)) ~ OWS ~ EOI ~> { (digits: String) =>
+      val length = digits.toLongOption.getOrElse(
+        throw ParsingException("`Content-Length` header value must not exceed 63-bit integer range"))
+      `Content-Length`(length)
+    }
   }
 
-  // https://tools.ietf.org/html/rfc7231#section-3.1.4.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.7
   def `content-location` = rule {
     // we are bit more relaxed than the spec here by also parsing a potential fragment
     // but catch it in the `Content-Location` instance validation (with a `require` in the constructor)
     uriReference ~ EOI ~> (`Content-Location`(_))
   }
 
-  // http://tools.ietf.org/html/rfc7233#section-4.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4
   def `content-range` = rule {
     `byte-content-range` ~ EOI ~> (`Content-Range`(_, _)) | `other-content-range` ~ EOI ~> (`Content-Range`(_, _))
   }
@@ -131,23 +147,23 @@ private[parser] trait SimpleHeaders {
     }
   }
 
-  // http://tools.ietf.org/html/rfc7231#section-7.1.1.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-6.6.1
   def `date` = rule {
-    `HTTP-date` ~ EOI ~> (Date(_))
+    dateHeaderValue ~ EOI ~> (Date(_))
   }
 
-  // http://tools.ietf.org/html/rfc7232#section-2.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3
   def etag = rule { `entity-tag` ~ EOI ~> (ETag(_)) }
 
-  // http://tools.ietf.org/html/rfc7231#section-5.1.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.1
   def `expect` = rule {
     ignoreCase("100-continue") ~ OWS ~ EOI ~ push(Expect.`100-continue`)
   }
 
-  // http://tools.ietf.org/html/rfc7234#section-5.3
+  // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.3
   def `expires` = rule { `expires-date` ~ EOI ~> (Expires(_)) }
 
-  // http://tools.ietf.org/html/rfc7230#section-5.4
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.2
   // We don't accept scoped IPv6 addresses as they should not appear in the Host header,
   // see also https://issues.apache.org/bugzilla/show_bug.cgi?id=35122 (WONTFIX in Apache 2 issue) and
   // https://bugzilla.mozilla.org/show_bug.cgi?id=464162 (FIXED in mozilla)
@@ -157,33 +173,32 @@ private[parser] trait SimpleHeaders {
     runSubParser(newUriParser(_).`hostAndPort-pushed`) ~ EOI ~> (Host(_, _))
   }
 
-  // http://tools.ietf.org/html/rfc7232#section-3.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1
   def `if-match` = rule(
     ws('*') ~ EOI ~ push(`If-Match`.`*`)
     | listStart ~ oneOrMore(`entity-tag`).separatedBy(
       listSep) ~ listEnd ~ EOI ~> (tags => `If-Match`(EntityTagRange(tags: _*))))
 
-  // http://tools.ietf.org/html/rfc7232#section-3.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.3
   def `if-modified-since` = rule { `HTTP-date` ~ EOI ~> (`If-Modified-Since`(_)) }
 
-  // http://tools.ietf.org/html/rfc7232#section-3.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2
   def `if-none-match` = rule {
     ws('*') ~ EOI ~ push(`If-None-Match`.`*`) |
     listStart ~ oneOrMore(`entity-tag`).separatedBy(
       listSep) ~ listEnd ~ EOI ~> (tags => `If-None-Match`(EntityTagRange(tags: _*)))
   }
 
-  // http://tools.ietf.org/html/rfc7232#section-3.5
-  // http://tools.ietf.org/html/rfc7233#section-3.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5
   def `if-range` = rule { (`entity-tag` ~> (Left(_)) | `HTTP-date` ~> (Right(_))) ~ EOI ~> (`If-Range`(_)) }
 
-  // http://tools.ietf.org/html/rfc7232#section-3.4
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4
   def `if-unmodified-since` = rule { `HTTP-date` ~ EOI ~> (`If-Unmodified-Since`(_)) }
 
-  // http://tools.ietf.org/html/rfc7232#section-2.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.2
   def `last-modified` = rule { `HTTP-date` ~ EOI ~> (`Last-Modified`(_)) }
 
-  // http://tools.ietf.org/html/rfc7231#section-7.1.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.2
   def location = rule {
     uriReference ~ EOI ~> (Location(_))
   }
@@ -191,30 +206,33 @@ private[parser] trait SimpleHeaders {
   // http://tools.ietf.org/html/rfc6454#section-7
   def `origin` = rule { `origin-list-or-null` ~ EOI ~> (Origin(_)) }
 
-  // http://tools.ietf.org/html/rfc7235#section-4.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.7.1
   def `proxy-authenticate` = rule {
     listStart ~ oneOrMore(challenge).separatedBy(listSep) ~ listEnd ~ EOI ~> (`Proxy-Authenticate`(_))
   }
 
-  // http://tools.ietf.org/html/rfc7235#section-4.4
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.7.2
   def `proxy-authorization` = rule { credentials ~ EOI ~> (`Proxy-Authorization`(_)) }
 
-  // http://tools.ietf.org/html/rfc7233#section-3.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2
   def `range` = rule { `byte-ranges-specifier` /*| `other-ranges-specifier` */ ~ EOI ~> (Range(_, _)) }
 
-  // http://tools.ietf.org/html/rfc7231#section-5.5.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.3
   def referer = rule {
     // we are bit more relaxed than the spec here by also parsing a potential fragment
     // but catch it in the `Referer` instance validation (with a `require` in the constructor)
     uriReference ~ EOI ~> (Referer(_))
   }
 
-  // https://tools.ietf.org/html/rfc7231#section-7.1.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3
   def `retry-after` = rule {
-    (`HTTP-date` ~> (RetryAfterDateTime(_)) | `delta-seconds` ~> (RetryAfterDuration(_))) ~ EOI ~> (`Retry-After`(_))
+    // The shared HTTP-date rule also accepts a bare '0' for compatibility.
+    // Skip decimal padding while leaving at least one digit for the bounded parser.
+    (zeroOrMore('0' ~ &(CharacterClasses.DIGIT)) ~ `delta-seconds` ~> (RetryAfterDuration(_)) |
+    `HTTP-date`                                                    ~> (RetryAfterDateTime(_))) ~ EOI ~> (`Retry-After`(_))
   }
 
-  // http://tools.ietf.org/html/rfc7231#section-7.4.2
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.4
   def server = rule { products ~ EOI ~> (Server(_)) }
 
   // https://tools.ietf.org/html/rfc6797#section-6
@@ -234,11 +252,26 @@ private[parser] trait SimpleHeaders {
     }
   }
 
-  def te = rule {
-    listStart ~ oneOrMore(`transfer-coding`).separatedBy(listSep) ~ listEnd ~ EOI ~> (TE(_))
+  // RFC 9110 sections 10.1.4 and 12.4.2: TE can attach a weight to a transfer coding.
+  def te = {
+    def weightedCompressionCoding = rule {
+      (ignoreCase("gzip") ~ push("gzip")
+      | ignoreCase("deflate") ~ push("deflate")
+      | ignoreCase("compress") ~ push("compress")) ~
+      OWS ~ ws(';') ~ ignoreCase("q=") ~
+      capture('0' ~ optional('.' ~ optional((1 to 3).times(Digit)))
+        | '1' ~ optional('.' ~ optional((1 to 3).times('0')))) ~ OWS ~>
+      ((name: String, weight: String) => TransferEncodings.Extension(name, Map("q" -> weight)): TransferEncoding)
+    }
+
+    rule {
+      // Keep the existing unweighted path. Only TE interprets a following weight on a built-in coding.
+      listStart ~ oneOrMore(`transfer-coding` ~ !';' | weightedCompressionCoding).separatedBy(listSep) ~
+      listEnd ~ EOI ~> (TE(_))
+    }
   }
 
-  // http://tools.ietf.org/html/rfc7230#section-3.3.1
+  // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1
   def `transfer-encoding` = rule {
     listStart ~ oneOrMore(`transfer-coding`).separatedBy(listSep) ~ listEnd ~ EOI ~> (`Transfer-Encoding`(_))
   }
@@ -248,7 +281,7 @@ private[parser] trait SimpleHeaders {
     `cookie-pair` ~> (_.toCookie) ~ zeroOrMore(ws(';') ~ `cookie-av`) ~ EOI ~> (`Set-Cookie`(_))
   }
 
-  // http://tools.ietf.org/html/rfc7230#section-6.7
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8
   def upgrade = rule {
     listStart ~ oneOrMore(protocol).separatedBy(listSep) ~ listEnd ~ EOI ~> (Upgrade(_))
   }
@@ -257,18 +290,16 @@ private[parser] trait SimpleHeaders {
     token ~ optional(ws("/") ~ token) ~> (UpgradeProtocol(_, _))
   }
 
-  // http://tools.ietf.org/html/rfc7231#section-5.5.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5
   def `user-agent` = rule { products ~ EOI ~> (`User-Agent`(_)) }
 
-  // http://tools.ietf.org/html/rfc7235#section-4.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.6.1
   def `www-authenticate` = rule {
     listStart ~ oneOrMore(challenge).separatedBy(listSep) ~ listEnd ~ EOI ~> (`WWW-Authenticate`(_))
   }
 
-  // de-facto standard as per http://en.wikipedia.org/wiki/X-Forwarded-For
-  // It's not clear in which format IpV6 addresses are to be expected, the ones we've seen in the wild
-  // were not quoted and that's also what the "Transition" section in the draft says:
-  // http://tools.ietf.org/html/draft-ietf-appsawg-http-forwarded-10
+  // X-Forwarded-For is a legacy field. RFC 7239 discusses how IPv6 address formatting differs from Forwarded:
+  // https://www.rfc-editor.org/rfc/rfc7239.html#section-7.4
   def `x-forwarded-for` = {
     def addr =
       rule { (`ip-v4-address` | `ip-v6-address`) ~> (RemoteAddress(_)) | "unknown" ~ push(RemoteAddress.Unknown) }

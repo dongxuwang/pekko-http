@@ -15,7 +15,7 @@ package org.apache.pekko.http.impl.model.parser
 
 import scala.collection.immutable.TreeMap
 
-import org.parboiled2.{ CharPredicate, Parser, Rule1 }
+import org.parboiled2.{ CharPredicate, Parser, Rule0, Rule1 }
 
 import org.apache.pekko
 import pekko.http.impl.util._
@@ -81,9 +81,16 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
   }
 
   def `sf-string`: Rule1[String] = rule {
-    DQUOTE ~ clearSB() ~ zeroOrMore(`sf-string-char` ~ appendSB() | '\\' ~ `sf-string-escaped-char` ~ appendSB()) ~
-    push(sb.toString) ~ DQUOTE ~ OWS
+    DQUOTE ~ clearSB() ~ `sf-string-content` ~ push(sb.toString) ~ DQUOTE ~ OWS
   }
+
+  private def `sf-string-content`: Rule0 =
+    if (hasCapturedFieldWhitespace) {
+      rule {
+        zeroOrMore(
+          `sf-string-char` ~ appendQuotedFieldChar(false) | '\\' ~ `sf-string-escaped-char` ~ appendSB())
+      }
+    } else rule { zeroOrMore(`sf-string-char` ~ appendSB() | '\\' ~ `sf-string-escaped-char` ~ appendSB()) }
 
   def `sf-string-char` = rule { sfStringChar }
 
@@ -117,7 +124,7 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
 
   // RFC 9110 sections 5.6.6 and 12.5.1: parameter slots may be empty.
   def `media-range-decl` = rule {
-    `media-range-def` ~ OWS ~ zeroOrMore(oneOrMore(ws(';')) ~ parameter) ~ zeroOrMore(ws(';')) ~> {
+    `media-range-def` ~ OWS ~ zeroOrMore(oneOrMore(ws(';')) ~ `media-range-parameter`) ~ zeroOrMore(ws(';')) ~> {
       (main, sub, params) =>
         if (sub == "*") {
           val mainLower = main.toRootLowerCase
@@ -130,6 +137,11 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
           MediaRange(getMediaType(main, sub, p contains "charset", p), q)
         }
     }
+  }
+
+  // Normalize only the case-insensitive quality key (RFC 9110 section 12.4.2).
+  private def `media-range-parameter` = rule {
+    parameter ~> ((param: (String, String)) => if (param._1 == "Q") ("q", param._2) else param)
   }
 
   // this specific ordering PREVENTS that next rule is allowed to parse `*/xyz` as a valid media range

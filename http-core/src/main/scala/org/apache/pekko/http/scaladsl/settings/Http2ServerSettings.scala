@@ -22,8 +22,10 @@ import pekko.annotation.ApiMayChange
 import pekko.annotation.DoNotInherit
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.Http2Protocol
+import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.impl.util._
 import pekko.http.javadsl
+import pekko.http.javadsl.settings.HpackIndexingPolicy
 
 import com.typesafe.config.Config
 
@@ -56,6 +58,36 @@ private[http] trait Http2CommonSettings {
  */
 @InternalApi
 private[http] object Http2CommonSettings {
+  private[http] final case class HpackPolicyOptions(
+      names: Set[String] = Set.empty,
+      private val explicit: Option[HpackIndexingPolicy] = None) {
+
+    val policy: HpackIndexingPolicy = explicit.getOrElse((name, _) => matchesNoIndexHeader(names, name))
+
+    override def toString: String = "HpackPolicyOptions(<configured>)"
+  }
+
+  def explicitHpackPolicy(policy: HpackIndexingPolicy): HpackPolicyOptions =
+    HpackPolicyOptions(explicit = Some(java.util.Objects.requireNonNull(policy)))
+
+  private val standardPseudoHeaders = Set(":method", ":scheme", ":authority", ":path", ":status")
+
+  // Match case insensitively without ever changing the encoded field name.
+  def matchesNoIndexHeader(names: Set[String], name: String): Boolean =
+    names.contains(name) || (name.forall(_ <= '\u007f') && names.contains(name.toRootLowerCase))
+
+  def readHpackPolicyOptions(config: Config): Option[HpackPolicyOptions] = {
+    val namesPath = "hpack-no-index-headers"
+    val rawNames = if (config.hasPath(namesPath)) config.getStringList(namesPath).asScala.toList else Nil
+    require(
+      rawNames.forall(name =>
+        standardPseudoHeaders.contains(name.toRootLowerCase) ||
+        (name.nonEmpty && name.forall(c => CharacterClasses.tchar(c)))),
+      s"$namesPath must contain valid HTTP field names or standard HTTP/2 pseudo-header names")
+    val names = rawNames.iterator.map(_.toRootLowerCase).toSet
+    Option.when(names.nonEmpty)(HpackPolicyOptions(names))
+  }
+
   def validate(settings: Http2CommonSettings): Unit = {
     import settings._
     if (pingInterval > Duration.Zero && pingTimeout > Duration.Zero) {
@@ -195,8 +227,37 @@ trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http
   def frameTypeThrottleInterval: FiniteDuration
   def withFrameTypeThrottleInterval(interval: FiniteDuration) = copy(frameTypeThrottleInterval = interval)
 
+  /**
+   * Whether the HTTP/2 server exposes server-wide OPTIONS requests to the application.
+   *
+   * @since 2.1.0
+   */
+  def acceptAsteriskOptions: Boolean = self.asteriskOptionsEnabled
+
+  /**
+   * Configure whether the HTTP/2 server exposes server-wide OPTIONS requests. Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  override def withAcceptAsteriskOptions(enabled: Boolean): Http2ServerSettings =
+    if (enabled == acceptAsteriskOptions) this
+    else copy(asteriskOptionsEnabled = enabled)
+
   @InternalApi
   private[http] def internalSettings: Option[Http2InternalServerSettings]
+
+  @InternalApi
+  private[http] final def hpackPolicyOptions: Option[Http2CommonSettings.HpackPolicyOptions] =
+    self.outboundHpackPolicy
+
+  /**
+   * Sets the outbound HPACK indexing policy, replacing the configured header-name list or a previously supplied policy.
+   *
+   * @since 2.1.0
+   */
+  override def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ServerSettings =
+    copy(outboundHpackPolicy = Some(Http2CommonSettings.explicitHpackPolicy(policy)))
+
   @InternalApi
   private[http] def withInternalSettings(newValue: Http2InternalServerSettings): Http2ServerSettings =
     copy(internalSettings = Some(newValue))
@@ -226,7 +287,9 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleCost: Int,
       frameTypeThrottleBurst: Int,
       frameTypeThrottleInterval: FiniteDuration,
-      internalSettings: Option[Http2InternalServerSettings])
+      internalSettings: Option[Http2InternalServerSettings],
+      asteriskOptionsEnabled: Boolean,
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions])
       extends Http2ServerSettings {
     require(maxConcurrentStreams > 0, "max-concurrent-streams must be > 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -251,10 +314,127 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
     require(maxConnectionAgeJitter >= 0 && maxConnectionAgeJitter < 1,
       "max-connection-age-jitter must be >= 0 and < 1")
     Http2CommonSettings.validate(this)
+
+    // Some public Scala withers infer this implementation as their result. Keep the published constructor
+    // and copy descriptors; a copy compiled before either setting must preserve both on the receiver.
+    def this(
+        maxConcurrentStreams: Int,
+        maxHeaderListSize: Int,
+        maxFrameSize: Int,
+        requestEntityChunkSize: Int,
+        incomingConnectionLevelBufferSize: Int,
+        incomingStreamLevelBufferSize: Int,
+        minCollectStrictEntitySize: Int,
+        outgoingControlFrameBufferSize: Int,
+        logFrames: Boolean,
+        pingInterval: FiniteDuration,
+        pingTimeout: FiniteDuration,
+        maxConnectionAge: Duration,
+        maxConnectionAgeGrace: Duration,
+        maxConnectionAgeJitter: Double,
+        frameTypeThrottleFrameTypes: Set[String],
+        frameTypeThrottleCost: Int,
+        frameTypeThrottleBurst: Int,
+        frameTypeThrottleInterval: FiniteDuration,
+        internalSettings: Option[Http2InternalServerSettings]) =
+      this(
+        maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
+        outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
+        maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None)
+
+    def copy(
+        maxConcurrentStreams: Int,
+        maxHeaderListSize: Int,
+        maxFrameSize: Int,
+        requestEntityChunkSize: Int,
+        incomingConnectionLevelBufferSize: Int,
+        incomingStreamLevelBufferSize: Int,
+        minCollectStrictEntitySize: Int,
+        outgoingControlFrameBufferSize: Int,
+        logFrames: Boolean,
+        pingInterval: FiniteDuration,
+        pingTimeout: FiniteDuration,
+        maxConnectionAge: Duration,
+        maxConnectionAgeGrace: Duration,
+        maxConnectionAgeJitter: Double,
+        frameTypeThrottleFrameTypes: Set[String],
+        frameTypeThrottleCost: Int,
+        frameTypeThrottleBurst: Int,
+        frameTypeThrottleInterval: FiniteDuration,
+        internalSettings: Option[Http2InternalServerSettings]): Http2ServerSettingsImpl =
+      copy(
+        maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
+        outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
+        maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings,
+        asteriskOptionsEnabled = this.asteriskOptionsEnabled,
+        outboundHpackPolicy = this.outboundHpackPolicy)
+
+    def copy(
+        maxConcurrentStreams: Int = this.maxConcurrentStreams,
+        maxHeaderListSize: Int = this.maxHeaderListSize,
+        maxFrameSize: Int = this.maxFrameSize,
+        requestEntityChunkSize: Int = this.requestEntityChunkSize,
+        incomingConnectionLevelBufferSize: Int = this.incomingConnectionLevelBufferSize,
+        incomingStreamLevelBufferSize: Int = this.incomingStreamLevelBufferSize,
+        minCollectStrictEntitySize: Int = this.minCollectStrictEntitySize,
+        outgoingControlFrameBufferSize: Int = this.outgoingControlFrameBufferSize,
+        logFrames: Boolean = this.logFrames,
+        pingInterval: FiniteDuration = this.pingInterval,
+        pingTimeout: FiniteDuration = this.pingTimeout,
+        maxConnectionAge: Duration = this.maxConnectionAge,
+        maxConnectionAgeGrace: Duration = this.maxConnectionAgeGrace,
+        maxConnectionAgeJitter: Double = this.maxConnectionAgeJitter,
+        frameTypeThrottleFrameTypes: Set[String] = this.frameTypeThrottleFrameTypes,
+        frameTypeThrottleCost: Int = this.frameTypeThrottleCost,
+        frameTypeThrottleBurst: Int = this.frameTypeThrottleBurst,
+        frameTypeThrottleInterval: FiniteDuration = this.frameTypeThrottleInterval,
+        internalSettings: Option[Http2InternalServerSettings] = this.internalSettings,
+        asteriskOptionsEnabled: Boolean = this.asteriskOptionsEnabled,
+        outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
+          this.outboundHpackPolicy): Http2ServerSettingsImpl =
+      new Http2ServerSettingsImpl(
+        maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
+        outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
+        maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, asteriskOptionsEnabled,
+        outboundHpackPolicy)
   }
 
   private[http] object Http2ServerSettingsImpl
       extends pekko.http.impl.util.SettingsCompanionImpl[Http2ServerSettingsImpl]("pekko.http.server.http2") {
+    // Preserve the released factory descriptor as well as the constructor and copy descriptors.
+    def apply(
+        maxConcurrentStreams: Int,
+        maxHeaderListSize: Int,
+        maxFrameSize: Int,
+        requestEntityChunkSize: Int,
+        incomingConnectionLevelBufferSize: Int,
+        incomingStreamLevelBufferSize: Int,
+        minCollectStrictEntitySize: Int,
+        outgoingControlFrameBufferSize: Int,
+        logFrames: Boolean,
+        pingInterval: FiniteDuration,
+        pingTimeout: FiniteDuration,
+        maxConnectionAge: Duration,
+        maxConnectionAgeGrace: Duration,
+        maxConnectionAgeJitter: Double,
+        frameTypeThrottleFrameTypes: Set[String],
+        frameTypeThrottleCost: Int,
+        frameTypeThrottleBurst: Int,
+        frameTypeThrottleInterval: FiniteDuration,
+        internalSettings: Option[Http2InternalServerSettings]): Http2ServerSettingsImpl =
+      new Http2ServerSettingsImpl(
+        maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
+        outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
+        maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings)
+
     def fromSubConfig(root: Config, c: Config): Http2ServerSettingsImpl = Http2ServerSettingsImpl(
       maxConcurrentStreams = c.getInt("max-concurrent-streams"),
       maxHeaderListSize = c.getIntBytes("max-header-list-size"),
@@ -274,7 +454,9 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleCost = c.getInt("frame-type-throttle.cost"),
       frameTypeThrottleBurst = c.getInt("frame-type-throttle.burst"),
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
-      None // no possibility to configure internal settings with config
+      internalSettings = None,
+      asteriskOptionsEnabled = c.hasPath("accept-asterisk-options") && c.getBoolean("accept-asterisk-options"),
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c)
     )
   }
 }
@@ -350,6 +532,22 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
 
   def maxPersistentAttempts: Int
   override def withMaxPersistentAttempts(max: Int): Http2ClientSettings = copy(maxPersistentAttempts = max)
+
+  /**
+   * Whether to expose trailers through a chunked entity for an open, content-eligible response declaring zero
+   * content bytes. Off by default to retain the known-empty response entity.
+   *
+   * @since 2.1.0
+   */
+  def exposeZeroLengthResponseTrailers: Boolean = false
+
+  /**
+   * Controls whether open, content-eligible zero-length responses expose trailers through a chunked entity.
+   *
+   * @since 2.1.0
+   */
+  override def withExposeZeroLengthResponseTrailers(enabled: Boolean): Http2ClientSettings =
+    copy(exposeZeroLengthResponseTrailers = enabled)
 
   /**
    * The maximum age of a connection created by `managedPersistentHttp2` or
@@ -437,8 +635,38 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
   def withFrameTypeThrottleInterval(interval: FiniteDuration): Http2ClientSettings =
     copy(frameTypeThrottleInterval = interval)
 
+  /**
+   * Whether this client sends a server-wide OPTIONS request for an absolute HTTP(S) URI without a path or query.
+   * Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  def sendAsteriskOptions: Boolean = self.sendAsteriskOptionsEnabled
+
+  /**
+   * Enable server-wide OPTIONS for peers that support asterisk-form requests.
+   *
+   * @since 2.1.0
+   */
+  override def withSendAsteriskOptions(enabled: Boolean): Http2ClientSettings =
+    if (enabled == sendAsteriskOptions) this
+    else copy(sendAsteriskOptionsEnabled = enabled)
+
   @InternalApi
   private[http] def internalSettings: Option[Http2InternalClientSettings]
+
+  @InternalApi
+  private[http] final def hpackPolicyOptions: Option[Http2CommonSettings.HpackPolicyOptions] =
+    self.outboundHpackPolicy
+
+  /**
+   * Sets the outbound HPACK indexing policy, replacing the configured header-name list or a previously supplied policy.
+   *
+   * @since 2.1.0
+   */
+  override def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ClientSettings =
+    copy(outboundHpackPolicy = Some(Http2CommonSettings.explicitHpackPolicy(policy)))
+
   @InternalApi
   private[http] def withInternalSettings(newValue: Http2InternalClientSettings): Http2ClientSettings =
     copy(internalSettings = Some(newValue))
@@ -470,7 +698,10 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleCost: Int,
       frameTypeThrottleBurst: Int,
       frameTypeThrottleInterval: FiniteDuration,
-      internalSettings: Option[Http2InternalClientSettings])
+      internalSettings: Option[Http2InternalClientSettings],
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
+      override val exposeZeroLengthResponseTrailers: Boolean,
+      sendAsteriskOptionsEnabled: Boolean)
       extends Http2ClientSettings with javadsl.settings.Http2ClientSettings {
     require(maxConcurrentStreams >= 0, "max-concurrent-streams must be >= 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -493,10 +724,137 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       "frame-type-throttle.burst must be >= 0")
     require(frameTypeThrottleInterval.toMillis > 0, "frame-type-throttle.interval must be a positive duration")
     Http2CommonSettings.validate(this)
+
+    // Public setters can infer this implementation as their return type. Retain the released JVM
+    // constructor and copy descriptors, preserving all current options when an existing caller copies settings.
+    def this(
+        maxConcurrentStreams: Int,
+        maxHeaderListSize: Int,
+        maxFrameSize: Int,
+        requestEntityChunkSize: Int,
+        incomingConnectionLevelBufferSize: Int,
+        incomingStreamLevelBufferSize: Int,
+        outgoingControlFrameBufferSize: Int,
+        logFrames: Boolean,
+        pingInterval: FiniteDuration,
+        pingTimeout: FiniteDuration,
+        maxPersistentAttempts: Int,
+        persistentConnectionMaxAge: Duration,
+        persistentConnectionMaxAgeJitter: Double,
+        completionTimeout: FiniteDuration,
+        baseConnectionBackoff: FiniteDuration,
+        maxConnectionBackoff: FiniteDuration,
+        frameTypeThrottleFrameTypes: Set[String],
+        frameTypeThrottleCost: Int,
+        frameTypeThrottleBurst: Int,
+        frameTypeThrottleInterval: FiniteDuration,
+        internalSettings: Option[Http2InternalClientSettings]) =
+      this(maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, outgoingControlFrameBufferSize,
+        logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
+        persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
+        frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
+        internalSettings, None, false, false)
+
+    def copy(
+        maxConcurrentStreams: Int,
+        maxHeaderListSize: Int,
+        maxFrameSize: Int,
+        requestEntityChunkSize: Int,
+        incomingConnectionLevelBufferSize: Int,
+        incomingStreamLevelBufferSize: Int,
+        outgoingControlFrameBufferSize: Int,
+        logFrames: Boolean,
+        pingInterval: FiniteDuration,
+        pingTimeout: FiniteDuration,
+        maxPersistentAttempts: Int,
+        persistentConnectionMaxAge: Duration,
+        persistentConnectionMaxAgeJitter: Double,
+        completionTimeout: FiniteDuration,
+        baseConnectionBackoff: FiniteDuration,
+        maxConnectionBackoff: FiniteDuration,
+        frameTypeThrottleFrameTypes: Set[String],
+        frameTypeThrottleCost: Int,
+        frameTypeThrottleBurst: Int,
+        frameTypeThrottleInterval: FiniteDuration,
+        internalSettings: Option[Http2InternalClientSettings]): Http2ClientSettingsImpl =
+      copy(maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, outgoingControlFrameBufferSize,
+        logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
+        persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
+        frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
+        internalSettings, outboundHpackPolicy = this.outboundHpackPolicy,
+        exposeZeroLengthResponseTrailers = this.exposeZeroLengthResponseTrailers,
+        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled)
+
+    def copy(
+        maxConcurrentStreams: Int = this.maxConcurrentStreams,
+        maxHeaderListSize: Int = this.maxHeaderListSize,
+        maxFrameSize: Int = this.maxFrameSize,
+        requestEntityChunkSize: Int = this.requestEntityChunkSize,
+        incomingConnectionLevelBufferSize: Int = this.incomingConnectionLevelBufferSize,
+        incomingStreamLevelBufferSize: Int = this.incomingStreamLevelBufferSize,
+        outgoingControlFrameBufferSize: Int = this.outgoingControlFrameBufferSize,
+        logFrames: Boolean = this.logFrames,
+        pingInterval: FiniteDuration = this.pingInterval,
+        pingTimeout: FiniteDuration = this.pingTimeout,
+        maxPersistentAttempts: Int = this.maxPersistentAttempts,
+        persistentConnectionMaxAge: Duration = this.persistentConnectionMaxAge,
+        persistentConnectionMaxAgeJitter: Double = this.persistentConnectionMaxAgeJitter,
+        completionTimeout: FiniteDuration = this.completionTimeout,
+        baseConnectionBackoff: FiniteDuration = this.baseConnectionBackoff,
+        maxConnectionBackoff: FiniteDuration = this.maxConnectionBackoff,
+        frameTypeThrottleFrameTypes: Set[String] = this.frameTypeThrottleFrameTypes,
+        frameTypeThrottleCost: Int = this.frameTypeThrottleCost,
+        frameTypeThrottleBurst: Int = this.frameTypeThrottleBurst,
+        frameTypeThrottleInterval: FiniteDuration = this.frameTypeThrottleInterval,
+        internalSettings: Option[Http2InternalClientSettings] = this.internalSettings,
+        outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
+          this.outboundHpackPolicy,
+        exposeZeroLengthResponseTrailers: Boolean = this.exposeZeroLengthResponseTrailers,
+        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled): Http2ClientSettingsImpl =
+      new Http2ClientSettingsImpl(maxConcurrentStreams, maxHeaderListSize, maxFrameSize,
+        requestEntityChunkSize, incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize,
+        outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxPersistentAttempts,
+        persistentConnectionMaxAge, persistentConnectionMaxAgeJitter, completionTimeout,
+        baseConnectionBackoff, maxConnectionBackoff, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, outboundHpackPolicy,
+        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled)
   }
 
   private[http] object Http2ClientSettingsImpl
       extends pekko.http.impl.util.SettingsCompanionImpl[Http2ClientSettingsImpl]("pekko.http.client.http2") {
+    // Preserve the released factory signatures; the legacy factory leaves the option disabled.
+    def apply(
+        maxConcurrentStreams: Int,
+        maxHeaderListSize: Int,
+        maxFrameSize: Int,
+        requestEntityChunkSize: Int,
+        incomingConnectionLevelBufferSize: Int,
+        incomingStreamLevelBufferSize: Int,
+        outgoingControlFrameBufferSize: Int,
+        logFrames: Boolean,
+        pingInterval: FiniteDuration,
+        pingTimeout: FiniteDuration,
+        maxPersistentAttempts: Int,
+        persistentConnectionMaxAge: Duration,
+        persistentConnectionMaxAgeJitter: Double,
+        completionTimeout: FiniteDuration,
+        baseConnectionBackoff: FiniteDuration,
+        maxConnectionBackoff: FiniteDuration,
+        frameTypeThrottleFrameTypes: Set[String],
+        frameTypeThrottleCost: Int,
+        frameTypeThrottleBurst: Int,
+        frameTypeThrottleInterval: FiniteDuration,
+        internalSettings: Option[Http2InternalClientSettings]): Http2ClientSettingsImpl =
+      new Http2ClientSettingsImpl(
+        maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, outgoingControlFrameBufferSize,
+        logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
+        persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
+        frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
+        internalSettings)
+
     def fromSubConfig(root: Config, c: Config): Http2ClientSettingsImpl = Http2ClientSettingsImpl(
       maxConcurrentStreams = c.getInt("max-concurrent-streams"),
       maxHeaderListSize = c.getIntBytes("max-header-list-size"),
@@ -509,6 +867,9 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       pingInterval = c.getFiniteDuration("ping-interval"),
       pingTimeout = c.getFiniteDuration("ping-timeout"),
       maxPersistentAttempts = c.getInt("max-persistent-attempts"),
+      // A directly supplied Config may omit this setting or mask it with null.
+      exposeZeroLengthResponseTrailers = c.hasPath("expose-zero-length-response-trailers") &&
+        c.getBoolean("expose-zero-length-response-trailers"),
       persistentConnectionMaxAge = c.getPotentiallyInfiniteDuration("persistent-connection-max-age"),
       persistentConnectionMaxAgeJitter = c.getDouble("persistent-connection-max-age-jitter"),
       completionTimeout = c.getFiniteDuration("completion-timeout"),
@@ -518,7 +879,9 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleCost = c.getInt("frame-type-throttle.cost"),
       frameTypeThrottleBurst = c.getInt("frame-type-throttle.burst"),
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
-      internalSettings = None // no possibility to configure internal settings with config
+      internalSettings = None, // no possibility to configure internal settings with config
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
+      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options")
     )
   }
 }

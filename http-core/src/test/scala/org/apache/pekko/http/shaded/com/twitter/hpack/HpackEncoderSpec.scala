@@ -26,6 +26,7 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
 import org.apache.pekko.http.impl.util.{ ByteStringOutputStream, StringTools }
+import org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy
 
 class HpackEncoderSpec extends AnyWordSpec with Matchers {
 
@@ -67,6 +68,73 @@ class HpackEncoderSpec extends AnyWordSpec with Matchers {
     decodeHeaderFields(decoder, bytes).map { case (name, value, _) => name -> value }
 
   private def decodeHeaders(bytes: Array[Byte]): Seq[(String, String)] = decodeHeaders(new Decoder(8192, 4096), bytes)
+
+  "HPACK insertion policy" should {
+    "call an injected policy only when an entry can be inserted" in {
+      val encoder = new Encoder(4096)
+      val out = new ByteStringOutputStream(32)
+      val seen = scala.collection.mutable.Buffer.empty[(String, String)]
+      val policy: HpackIndexingPolicy = (name, value) => {
+        seen += name -> value
+        value == "skip-me"
+      }
+
+      encoder.encodeHeader(out, ":method", "GET", false, policy)
+      encoder.encodeHeader(out, "x-label", "kept", false, policy)
+      encoder.encodeHeader(out, "x-label", "kept", false, policy)
+      encoder.encodeHeader(out, "x-label", "kept", true, policy)
+      encoder.encodeHeader(out, "x-label", "skip-me", false, policy)
+      encoder.encodeHeader(out, "x-label", "x" * 5000, false, policy)
+      new Encoder(0).encodeHeader(out, "x-label", "zero-capacity", false, policy)
+
+      seen.toSeq shouldBe Seq("x-label" -> "kept", "x-label" -> "skip-me")
+      encoder.length() shouldBe 1
+    }
+
+    "retain ordinary Latin-1 values with an explicit insertion policy" in {
+      val encoder = new Encoder(4096)
+      val decoder = new Decoder(8192, 4096)
+      val out = new ByteStringOutputStream(32)
+      val policy: HpackIndexingPolicy = (_, _) => false
+      val value = "caf\u00e9"
+
+      encoder.encodeHeader(out, "x-label", value, false, policy)
+      val literal = out.takeByteString().toArray
+      (literal.head & 0xC0) shouldBe 0x40
+      decodeHeaders(decoder, literal) shouldBe Seq("x-label" -> value)
+
+      encoder.encodeHeader(out, "x-label", value, false, policy)
+      val indexed = out.takeByteString().toArray
+      (indexed.head & 0x80) shouldBe 0x80
+      decodeHeaders(decoder, indexed) shouldBe Seq("x-label" -> value)
+    }
+
+    "preserve exact indexes and sensitivity while declining new entries" in {
+      val encoder = new Encoder(4096)
+      val decoder = new Decoder(8192, 4096)
+      val out = new ByteStringOutputStream(32)
+      val name = "x-synthetic-trace"
+
+      val skip: HpackIndexingPolicy = (_, _) => true
+      def field(n: String, v: String, sensitive: Boolean = false, skipInsertion: Boolean = false): Int = {
+        if (skipInsertion) encoder.encodeHeader(out, n, v, sensitive, skip)
+        else encoder.encodeHeader(out, n, v, sensitive)
+        val bytes = out.takeByteString().toArray
+        decodeHeaderFields(decoder, bytes) shouldBe Seq((n, v, sensitive))
+        bytes.head & 0xFF
+      }
+
+      field(":method", "GET", skipInsertion = true) shouldBe 0x82
+      field(name, "retained") & 0xC0 shouldBe 0x40
+      encoder.length() shouldBe 1
+      field(name, "retained", skipInsertion = true) & 0x80 shouldBe 0x80
+      field(name, "ordinary", skipInsertion = true) & 0xF0 shouldBe 0
+      // Use the same ordinary value to verify that an exact indexed hit never overrides sensitivity.
+      field(name, "retained", sensitive = true, skipInsertion = true) & 0xF0 shouldBe 0x10
+      encoder.length() shouldBe 1
+      encoder.getHeaderField(0).value shouldBe "retained"
+    }
+  }
 
   "HuffmanEncoder" should {
     // the string literals from RFC 7541 Appendix C.4 with their expected Huffman codes
@@ -133,6 +201,40 @@ class HpackEncoderSpec extends AnyWordSpec with Matchers {
       } shouldEqual expectedTable
     }
 
+    "preserve a populated dynamic table across an empty header block" in {
+      val encoder = new Encoder(4096)
+      val decoder = new Decoder(8192, 4096)
+      val field = "x-example-note" -> "retained"
+
+      def encode(fields: (String, String)*): Array[Byte] = {
+        val out = new ByteStringOutputStream(32)
+        fields.foreach { case (name, value) => encoder.encodeHeader(out, name, value, false) }
+        out.takeByteString().toArray
+      }
+
+      decodeHeaders(decoder, encode(field)) shouldEqual Seq(field)
+      decodeHeaders(decoder, encode()) shouldBe empty
+      decoder.length() shouldBe 1
+      val retained = decoder.getHeaderField(0)
+      (retained.name -> retained.value) shouldEqual field
+
+      // The single octet for this custom field is a reference to the dynamic table.
+      val indexed = encode(field)
+      indexed.length shouldBe 1
+      decodeHeaders(decoder, indexed) shouldEqual Seq(field)
+    }
+
+    "apply a table size update in a block without fields" in {
+      val encoder = new Encoder(4096)
+      val decoder = new Decoder(8192, 4096)
+      val out = new ByteStringOutputStream(16)
+      val updatedCapacity = 2048
+
+      encoder.setMaxHeaderTableSize(out, updatedCapacity)
+      decodeHeaders(decoder, out.takeByteString().toArray) shouldBe empty
+      decoder.getMaxHeaderTableSize() shouldBe updatedCapacity
+    }
+
     "decode consecutive requests without Huffman coding from RFC 7541 Appendix C.3" in {
       val decoder = new Decoder(8192, 4096)
       val authority = ":authority" -> "www.example.com"
@@ -148,7 +250,8 @@ class HpackEncoderSpec extends AnyWordSpec with Matchers {
         Seq(custom, cacheControl, authority), 164)
     }
 
-    "decode consecutive responses without Huffman coding from RFC 7541 Appendix C.5" in {
+    // C.5 and C.6 have the same table states because the size counts decoded octets.
+    def checkResponseBlocks(first: String, second: String, third: String): Unit = {
       val decoder = new Decoder(8192, 256)
       val cacheControl = "cache-control" -> "private"
       val date = "date" -> "Mon, 21 Oct 2013 20:13:21 GMT"
@@ -159,18 +262,39 @@ class HpackEncoderSpec extends AnyWordSpec with Matchers {
       val contentEncoding = "content-encoding" -> "gzip"
       val cookie = "set-cookie" -> "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"
 
-      checkBlock(decoder,
+      withClue("first response: ") {
+        checkBlock(decoder, first,
+          Seq(found, cacheControl, date, location), Seq(location, date, cacheControl, found), 222)
+      }
+      withClue("second response: ") {
+        checkBlock(decoder, second,
+          Seq(redirect, cacheControl, date, location), Seq(redirect, location, date, cacheControl), 222)
+      }
+      withClue("third response: ") {
+        checkBlock(decoder, third,
+          Seq(":status" -> "200", cacheControl, nextDate, location, contentEncoding, cookie),
+          Seq(cookie, contentEncoding, nextDate), 215)
+      }
+    }
+
+    "decode consecutive responses without Huffman coding from RFC 7541 Appendix C.5" in {
+      checkResponseBlocks(
         "4803 3330 3258 0770 7269 7661 7465 611d 4d6f 6e2c 2032 3120 4f63 7420 " +
         "3230 3133 2032 303a 3133 3a32 3120 474d 546e 1768 7474 7073 3a2f 2f77 7777 2e65 7861 6d70 6c65 2e63 6f6d",
-        Seq(found, cacheControl, date, location), Seq(location, date, cacheControl, found), 222)
-      checkBlock(decoder, "4803 3330 37c1 c0bf",
-        Seq(redirect, cacheControl, date, location), Seq(redirect, location, date, cacheControl), 222)
-      checkBlock(decoder,
+        "4803 3330 37c1 c0bf",
         "88c1 611d 4d6f 6e2c 2032 3120 4f63 7420 3230 3133 2032 303a 3133 3a32 3220 474d " +
         "54c0 5a04 677a 6970 7738 666f 6f3d 4153 444a 4b48 514b 425a 584f 5157 454f 5049 " +
-        "5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 3630 303b 2076 6572 7369 6f6e 3d31",
-        Seq(":status" -> "200", cacheControl, nextDate, location, contentEncoding, cookie),
-        Seq(cookie, contentEncoding, nextDate), 215)
+        "5541 5851 5745 4f49 553b 206d 6178 2d61 6765 3d33 3630 303b 2076 6572 7369 6f6e 3d31")
+    }
+
+    "decode consecutive responses with Huffman coding from RFC 7541 Appendix C.6" in {
+      checkResponseBlocks(
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a6" +
+        "2d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+        "4883640effc1c0bf",
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab" +
+        "77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f" +
+        "9587316065c003ed4ee5b1063d5007")
     }
 
     "empty its dynamic table across consecutive size updates before fresh entries are added" in {
@@ -211,6 +335,7 @@ class HpackEncoderSpec extends AnyWordSpec with Matchers {
         expected.foreach { case (name, value) => encoder.encodeHeader(out, name, value, false) }
         val bytes = out.takeByteString().toArray
         decodeHeaders(decoder, bytes) shouldEqual expected
+        resize.foreach(capacity => decoder.getMaxHeaderTableSize() shouldBe capacity)
         // the decoder has to end up with the same dynamic table as the encoder
         decoder.length() shouldEqual encoder.length()
         decoder.size() shouldEqual encoder.size()
@@ -399,6 +524,17 @@ class HpackEncoderSpec extends AnyWordSpec with Matchers {
           decodeHeaders(bytes) shouldEqual Seq("x-opaque" -> value)
         }
       }
+    }
+
+    "round-trip an empty Huffman-encoded header value" in {
+      // RFC 7541 Section 5.2 permits an empty Huffman-coded string literal.
+      val name = "x-empty"
+      val bytes = encodeHeader(name, "", forceHuffmanOn = true, forceHuffmanOff = false)
+      // The empty value has no encoded data after its length prefix.
+      val valuePrefix = bytes.last
+      (valuePrefix & 0x80) shouldEqual 0x80
+      (valuePrefix & 0x7F) shouldEqual 0
+      decodeHeaders(bytes) shouldEqual Seq(name -> "")
     }
 
     "use Huffman coding automatically only when it reduces the literal length" in {

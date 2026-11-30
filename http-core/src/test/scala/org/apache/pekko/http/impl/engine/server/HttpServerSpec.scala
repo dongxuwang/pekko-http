@@ -83,6 +83,54 @@ class HttpServerSpec extends PekkoSpec(
       shutdownBlueprint()
     })
 
+    "deliver a PUT with its request target and relative Content-Location intact" in
+    assertAllStagesStopped(new TestSetup {
+      try {
+        send("""PUT /documents/current HTTP/1.1
+               |Host: example.test
+               |Content-Location: previous
+               |Content-Type: text/plain; charset=UTF-8
+               |Content-Length: 11
+               |
+               |replacement""")
+
+        val request = expectRequest()
+        request.method shouldBe PUT
+        request.uri.toString shouldBe "http://example.test/documents/current"
+        request.header[`Content-Location`].map(_.uri.toString) shouldBe Some("previous")
+        val body = request.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        body.data shouldBe ByteString("replacement")
+
+        simpleResponse()
+      } finally shutdownBlueprint()
+    })
+
+    for {
+      captureRaw <- Seq(false, true)
+      (target, path) <- Seq("*" -> Uri.Path.Empty, "/" -> Uri.Path./)
+    } {
+      s"derive the HTTP/1.1 OPTIONS authority from Host (target=$target, raw capture=$captureRaw)" in
+      assertAllStagesStopped(new TestSetup {
+        override def settings: ServerSettings = super.settings.withRawRequestUriHeader(captureRaw)
+
+        try {
+          send(s"""OPTIONS $target HTTP/1.1
+                  |Host: example.test:8080
+                  |
+                  |""")
+
+          val request = expectRequest()
+          request.method shouldBe OPTIONS
+          request.uri shouldBe Uri(s"http://example.test:8080$path")
+          request.uri.path shouldBe path
+          request.uri.rawQueryString shouldBe None
+          request.header[Host] shouldBe Some(Host("example.test", 8080))
+          request.header[`Raw-Request-URI`].map(_.uri) shouldBe (if (captureRaw) Some(target) else None)
+          simpleResponse()
+        } finally shutdownBlueprint()
+      })
+    }
+
     "deliver one pending request per response when the HTTP/1 pipelining limit is reached" in
     assertAllStagesStopped(new TestSetup {
       override def settings = super.settings.withPipeliningLimit(2)
@@ -657,6 +705,30 @@ class HttpServerSpec extends PekkoSpec(
         }
       })
 
+    "preserve a relative Content-Location on GET and HEAD responses" in assertAllStagesStopped(new TestSetup {
+      val response = HttpResponse(headers = List(`Content-Location`(Uri("variants/manual.en"))), entity = "manual")
+
+      try {
+        for ((method, expectedBody) <- List("HEAD" -> "", "GET" -> "manual")) {
+          send(s"""$method /manual HTTP/1.1
+                  |Host: example.test
+                  |
+                  |""")
+          expectRequest().uri.path.toString shouldBe "/manual"
+          responses.sendNext(response)
+          expectResponseWithWipedDate(
+            s"""HTTP/1.1 200 OK
+               |Content-Location: variants/manual.en
+               |Server: pekko-http/test
+               |Date: XXXX
+               |Content-Type: text/plain; charset=UTF-8
+               |Content-Length: 6
+               |
+               |$expectedBody""")
+        }
+      } finally shutdownBlueprint()
+    })
+
     "not emit entities when responding to HEAD requests if transparent-head-requests is enabled (with Strict)" in
     assertAllStagesStopped(
       new TestSetup {
@@ -1023,9 +1095,9 @@ class HttpServerSpec extends PekkoSpec(
               |Yeah""")
         }
 
-        // client then closes the connection
-        netIn.sendComplete()
+        // Verify the server completes its output before the peer signals end of input.
         netOut.expectComplete()
+        netIn.sendComplete()
         requests.expectError()
       })
 
@@ -1448,6 +1520,60 @@ class HttpServerSpec extends PekkoSpec(
         requests.expectError()
       })
     }
+
+    for ((protocol, requestConnection) <- Seq(
+        HttpProtocols.`HTTP/1.1` -> Connection("close"),
+        HttpProtocols.`HTTP/1.0` -> Connection("close"),
+        HttpProtocols.`HTTP/1.0` -> Connection("close", "keep-alive")))
+      s"honor explicit request connection close with a keep-alive response on ${protocol.value} (${requestConnection.value})" in
+      assertAllStagesStopped(new TestSetup {
+        send(s"""GET / ${protocol.value}
+                |Host: example.com
+                |Connection: ${requestConnection.value}
+                |
+                |""")
+
+        val received = expectRequest()
+        received.protocol shouldBe protocol
+        received.header[Connection] shouldBe Some(requestConnection)
+        received.attributes shouldBe empty
+
+        responses.sendNext(HttpResponse(headers = Connection("keep-alive") :: Nil, entity = "done",
+          protocol = protocol))
+        expectResponseWithWipedDate(
+          s"""${protocol.value} 200 OK
+             |Server: pekko-http/test
+             |Date: XXXX
+             |Connection: close
+             |Content-Type: text/plain; charset=UTF-8
+             |Content-Length: 4
+             |
+             |done""")
+        expectNetworkClose()
+        closeNetworkInput()
+      })
+
+    "preserve a keep-alive response for an HTTP/1.0 request without an explicit close" in
+    assertAllStagesStopped(new TestSetup {
+      send("""GET / HTTP/1.0
+             |Host: example.com
+             |
+             |""")
+
+      expectRequest().header[Connection] shouldBe None
+      responses.sendNext(HttpResponse(headers = Connection("keep-alive") :: Nil, entity = "done",
+        protocol = HttpProtocols.`HTTP/1.0`))
+      expectResponseWithWipedDate(
+        """HTTP/1.0 200 OK
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Connection: Keep-Alive
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 4
+          |
+          |done""")
+      shutdownBlueprint()
+    })
 
     "add `Connection: close` to early responses" in assertAllStagesStopped(new TestSetup {
       send("""POST / HTTP/1.1

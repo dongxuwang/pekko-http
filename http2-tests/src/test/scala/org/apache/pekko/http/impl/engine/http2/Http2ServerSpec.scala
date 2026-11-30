@@ -28,7 +28,7 @@ import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
-import pekko.http.scaladsl.settings.ServerSettings
+import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.OverflowStrategy
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Source, SourceQueueWithComplete }
 import pekko.stream.testkit.TestPublisher
@@ -184,6 +184,38 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectDecodedResponseHEADERSPairs(1, endStream = true).toMap should contain(":status" -> "403")
         })
     }
+    "distinguish server-wide OPTIONS from OPTIONS on the root resource in an application handler"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          ServerSettings("pekko.http.server.http2.accept-asterisk-options = on").withServerHeader(None)
+
+        def rootHandler(request: HttpRequest): HttpResponse = {
+          request.method shouldBe HttpMethods.OPTIONS
+          val target = request.attribute(AttributeKeys.asteriskRequestTarget) match {
+            case Some("*") =>
+              request.uri shouldBe Uri("https://www.example.com")
+              "server-wide"
+            case None =>
+              request.uri shouldBe Uri("https://www.example.com/")
+              "root-resource"
+            case other => fail(s"Unexpected raw request target: $other")
+          }
+          HttpResponse(headers = List(RawHeader("x-options-target", target)))
+        }
+
+        def exchange(streamId: Int, path: String, expectedTarget: String): Unit = {
+          val headers = Seq(":method" -> "OPTIONS", ":scheme" -> "https", ":authority" -> "www.example.com",
+            ":path" -> path)
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, network.encodeHeaderPairs(headers))
+          user.emitResponse(streamId, rootHandler(user.expectRequest()))
+          val response = network.expectDecodedResponseHEADERSPairs(streamId).toMap
+          response should contain(":status" -> "200")
+          response should contain("x-options-target" -> expectedTarget)
+        }
+
+        exchange(1, "*", "server-wide")
+        exchange(3, "/", "root-resource")
+      })
 
     "support simple round-trips" should {
       abstract class SimpleRequestResponseRoundtripSetup extends TestSetup with RequestResponseProbes {
@@ -249,6 +281,36 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           user.emitResponse(streamId, HttpResponse())
           network.expectDecodedHEADERS(streamId).status shouldBe StatusCodes.OK
         })
+
+      for (programmatic <- List(false, true))
+        s"apply the ${if (programmatic) "programmatic" else "configured"} outbound HPACK insertion policy on the connection"
+          .inAssertAllStagesStopped(
+            new TestSetup with RequestResponseProbes {
+              override def settings: ServerSettings =
+                super.settings.withHttp2Settings(
+                  if (programmatic)
+                    super.settings.http2Settings.withHpackIndexingPolicy((name, value) =>
+                      name == "x-synthetic-trace" && value == "trace-value")
+                  else Http2ServerSettings(
+                    """pekko.http.server.http2.hpack-no-index-headers = ["X-Synthetic-Trace"]"""))
+
+              val selected = "x-synthetic-trace"
+              val normal = "x-label"
+              val request = HttpRequest(uri = "https://www.example.com/")
+              val response = HttpResponse(headers = List(
+                RawHeader("X-Synthetic-Trace", "trace-value"),
+                RawHeader(normal, "stable-label")))
+              val fields = new Http2FrameProbe.IndexedHeaderProbe(Set(selected, normal))
+
+              for (streamId <- List(1, 3)) {
+                network.sendRequest(streamId, request)
+                user.expectRequest()
+                user.emitResponse(streamId, response)
+                val seen = fields.read(network.expectHeaderBlock(streamId))
+                seen(selected) shouldBe ("trace-value" -> false)
+                seen(normal) shouldBe ("stable-label" -> (streamId == 3))
+              }
+            })
 
       "GET request in one HEADERS frame".inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
         requestResponseRoundtrip(
@@ -480,7 +542,34 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       }
 
       "fail if Http2StreamIdHeader missing" in pending
-      "automatically add `Date` header" in pending
+      "add a canonical Date header and preserve an explicitly supplied Date".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          import headers.Date
+
+          def responseDates(streamId: Int, response: HttpResponse): Seq[String] = {
+            network.sendRequest(streamId,
+              HttpRequest(uri = "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+            user.expectRequest()
+            user.emitResponse(streamId, response)
+            // The usual decoded response helper omits Date.
+            val pairs = network.decodeHeaders(network.expectHeaderBlock(streamId))
+            pairs should contain(":status" -> "200")
+            pairs.collect { case ("date", value) => value }
+          }
+
+          val generatedDates = responseDates(1, HttpResponse())
+          generatedDates should have size 1
+          val generated = generatedDates.head
+          val imfFixdate = """[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT"""
+          (generated should fullyMatch).regex(imfFixdate)
+          HttpHeader.parse("Date", generated) match {
+            case HttpHeader.ParsingResult.Ok(Date(date), Nil) => date.toRfc1123DateTimeString shouldBe generated
+            case other                                        => fail(s"Expected a valid generated Date header, got $other")
+          }
+
+          val supplied = Date(DateTime(1994, 11, 6, 8, 49, 37))
+          responseDates(3, HttpResponse(headers = List(supplied))) shouldBe Seq("Sun, 06 Nov 1994 08:49:37 GMT")
+        })
 
       "support custom methods".inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
         lazy val customMethod = HttpMethod.custom("BANANA")
@@ -529,15 +618,34 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         user.expectRequest()
         val response =
           HttpResponse(StatusCodes.OK,
+            headers = Seq(pekko.http.scaladsl.model.headers.Trailer(Seq("etag", "x-result"))),
             entity = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("Hello")))
             .addAttribute(AttributeKeys.trailer, Trailer(Seq(etag, RawHeader("X-Result", "Complete"))))
         user.emitResponse(streamId, response)
 
-        network.expectHeaderBlock(streamId, endStream = false)
-        network.expectDATA(streamId, endStream = false, ByteString("Hello"))
-        val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId)
+        val initialResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false)
+        initialResponseHeaders.filter { case (name, _) =>
+          name == "trailer" || name == "etag" || name == "x-result"
+        } shouldEqual Seq("trailer" -> "etag, x-result")
+        val (endStream, body) = network.expectDATAFrame(streamId)
+        endStream shouldBe false
+        body shouldBe ByteString("Hello")
+        val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
         trailingResponseHeaders shouldEqual Seq("etag" -> etag.value, "x-result" -> "Complete")
       })
+
+      "send trailing headers directly after the initial headers of an empty response".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val streamId = 1
+          val etag = ETag("saved")
+          network.sendRequest(streamId, Get("/"))
+          user.expectRequest()
+          user.emitResponse(streamId, HttpResponse().addAttribute(AttributeKeys.trailer, Trailer(etag)))
+
+          network.expectDecodedResponseHEADERSPairs(streamId, endStream = false) should contain(":status" -> "200")
+          network.expectDecodedResponseHEADERSPairs(streamId, endStream = true) shouldEqual Seq("etag" -> etag.value)
+        })
+
       "ignore the reserved bit of a stream identifier".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           // RFC 9113 5.1.1: the high bit of the stream identifier is reserved and must be ignored when receiving,
@@ -656,7 +764,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           user.emitResponse(streamId, HPackSpecExamples.FirstResponse)
           val headerPayload = network.expectHeaderBlock(1)
 
-          // Dynamic Table Size Update (https://tools.ietf.org/html/rfc7541#section-6.3) is
+          // Dynamic Table Size Update (https://www.rfc-editor.org/rfc/rfc7541.html#section-6.3) is
           //
           // 0   1   2   3   4   5   6   7
           // +---+---+---+---+---+---+---+---+
@@ -690,7 +798,28 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         request.entity shouldBe HttpEntity.Empty
 
         user.emitResponse(TheStreamId, HttpResponse())
-        network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId).toMap should contain(":status" -> "200")
+        val pairs = network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true).toMap
+        pairs should contain(":status" -> "200")
+        pairs.keySet should not contain "content-length"
+      })
+
+      "suppress trailing headers for a HEAD response without advertising a zero length".inAssertAllStagesStopped(
+        new HeadRequestSetup {
+          sendHeadRequest()
+          user.emitResponse(TheStreamId, HttpResponse().addAttribute(AttributeKeys.trailer, Trailer(ETag("saved"))))
+          val pairs = network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true).toMap
+          pairs should contain(":status" -> "200")
+          pairs.keySet should not contain "content-length"
+        })
+
+      "omit a zero content-length for a typed empty entity".inAssertAllStagesStopped(new HeadRequestSetup {
+        sendHeadRequest()
+        user.emitResponse(TheStreamId,
+          HttpResponse(entity = HttpEntity.empty(ContentTypes.`application/octet-stream`)))
+
+        val pairs = network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true).toMap
+        pairs should contain("content-type" -> "application/octet-stream")
+        pairs.keySet should not contain "content-length"
       })
 
       // RFC 9110 section 9.3.2: the server MUST NOT send content in a response to a HEAD request. The headers are
@@ -778,6 +907,11 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         pairs.keySet should not contain "content-length"
       })
 
+      "suppress trailing headers for a 204 response".inAssertAllStagesStopped(new GetRequestSetup {
+        val response = HttpResponse(StatusCodes.NoContent).addAttribute(AttributeKeys.trailer, Trailer(ETag("saved")))
+        responsePairs(response) should contain(":status" -> "204")
+      })
+
       // 205 is deliberately not exempt: RFC 9112 section 6.3 only lets 1xx, 204 and 304 be self delimiting, so a 205
       // has to be framed. This is the case PR #962 fixed for HTTP/1.1 and the one http4s/http4s#7919 reports.
       "render it for a 205".inAssertAllStagesStopped(new GetRequestSetup {
@@ -794,6 +928,65 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         pairs.keySet should not contain "content-length"
       })
     }
+
+    "preserve conditional GET 304 metadata in the terminal header block".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        val streamId = 1
+        val etag = ETag("cached")
+        val condition = headers.`If-None-Match`(headers.EntityTagRange(etag.etag))
+        network.sendHEADERS(streamId, endStream = true,
+          headers = Seq(
+            RawHeader(":method", "GET"),
+            RawHeader(":scheme", "https"),
+            RawHeader(":authority", "www.example.com"),
+            RawHeader(":path", "/cached"),
+            condition))
+
+        val request = user.expectRequest()
+        request.method shouldEqual HttpMethods.GET
+        request.header[headers.`If-None-Match`] shouldEqual Some(condition)
+        val cacheControl = headers.`Cache-Control`(CacheDirectives.`max-age`(60))
+        val vary = RawHeader("Vary", "Accept-Encoding")
+        user.emitResponse(streamId, HttpResponse(StatusCodes.NotModified, headers = Seq(etag, vary, cacheControl)))
+
+        val responseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+        val expectedFields = Seq(
+          ":status" -> "304",
+          "etag" -> "\"cached\"",
+          "vary" -> "Accept-Encoding",
+          "cache-control" -> "max-age=60")
+        expectedFields.foreach { case (name, value) =>
+          responseHeaders.filter(_._1 == name) shouldEqual Seq(name -> value)
+        }
+      })
+
+    "send a single-range 206 with distinct representation and content lengths".inAssertAllStagesStopped(
+      new TestSetup with HandlerFunctionSupport {
+        import scala.concurrent.Future
+
+        import pekko.http.scaladsl.server.Directives.{ complete, withRangeSupport }
+        import pekko.http.scaladsl.server.Route
+
+        override def handler: HttpRequest => Future[HttpResponse] =
+          Route.toFunction(withRangeSupport {
+            complete(HttpEntity(ContentTypes.`application/octet-stream`, ByteString("abcdefghij")))
+          })(system)
+
+        val streamId = 1
+        val request = Get("https://www.example.com/document").addHeader(RawHeader("range", "bytes=3-5"))
+        network.sendRequestHEADERS(streamId, request, endStream = true)
+
+        val responseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false)
+        val expectedFields = Seq(
+          ":status" -> "206",
+          "content-range" -> "bytes 3-5/10",
+          "content-length" -> "3",
+          "content-type" -> "application/octet-stream")
+        expectedFields.foreach { case (name, value) =>
+          responseHeaders.filter(_._1 == name) shouldEqual Seq(name -> value)
+        }
+        network.expectDATA(streamId, endStream = true, ByteString("def"))
+      })
 
     "complete an empty request entity after consecutive empty DATA frames".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
@@ -1426,7 +1619,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
       "distribute increases to SETTINGS_INITIAL_WINDOW_SIZE to streams correctly while sending out response".inAssertAllStagesStopped(
         new WaitingForResponseDataSetup {
-          // changes to SETTINGS_INITIAL_WINDOW_SIZE need to be distributed to active streams: https://httpwg.org/specs/rfc7540.html#InitialWindowSize
+          // A SETTINGS_INITIAL_WINDOW_SIZE change also adjusts active stream windows (RFC 9113 section 6.9.2).
           val bytesToSend = 70000 // > Http2Protocol.InitialWindowSize
           val missingWindow = bytesToSend - Http2Protocol.InitialWindowSize
           require(missingWindow >= 0)
@@ -2075,19 +2268,23 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
           network.sendWINDOW_UPDATE(1, maxSize * 5) // make sure we can receive such large response, on this stream
 
-          val theTooLargeByteString = ByteString("x" * (maxSize * 2))
-          val tooLargeEntity = Source.single(theTooLargeByteString)
-          val tooLargeResponse =
-            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, tooLargeEntity))
-          user.emitResponse(1, tooLargeResponse)
+          val responseBody = bytes(maxSize, 'x'.toByte) ++ bytes(maxSize, 'y'.toByte)
+          val response =
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(responseBody)))
+          user.emitResponse(1, response)
 
           network.expectHeaderBlock(1, endStream = false)
-          // we receive the DATA in 2 parts, since the ByteString does not fit in a single frame
-          val d1 = network.expectDATA(1, endStream = false, numBytes = maxSize)
-          val d2 = network.expectDATA(1, endStream = true, numBytes = maxSize)
-          (d1.toList should have).length(maxSize)
-          (d2.toList should have).length(maxSize)
-          (d1 ++ d2) should ===(theTooLargeByteString) // makes sure we received the parts in the right order
+          // Read individual frames: expectDATA can collect the requested size across several smaller frames.
+          val (firstEndStream, first) = network.expectDATAFrame(1)
+          firstEndStream shouldBe false
+          first.size shouldBe maxSize
+          val (secondEndStream, second) = network.expectDATAFrame(1)
+          second.size shouldBe maxSize
+          (first ++ second) shouldBe responseBody
+
+          // Source completion may arrive after the last non-empty DATA frame.
+          if (!secondEndStream)
+            network.expectFramePayload(FrameType.DATA, Flags.END_STREAM, 1) shouldBe ByteString.empty
         })
 
       "received SETTINGS_MAX_CONCURRENT_STREAMS should limit the number of streams".inAssertAllStagesStopped(
@@ -2131,11 +2328,73 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expect[HeadersFrame]().streamId shouldBe 7
         })
 
-      "received SETTINGS_HEADER_TABLE_SIZE" in new TestSetup with RequestResponseProbes {
-        network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, Math.pow(2, 15).toInt) // 32768, valid value (between 2^14 and 2^24 - 1)
+      "received SETTINGS_HEADER_TABLE_SIZE should resize the table across header blocks".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          private val response =
+            HttpResponse(StatusCodes.NoContent, headers = List(RawHeader("x-example", "value")))
 
-        network.expectSettingsAck() // TODO check that the setting was indeed applied
-      }
+          private def responseHeaderBlock(streamId: Int): ByteString = {
+            network.sendRequest(streamId, HttpRequest(uri = "https://www.example.com/"))
+            user.expectRequest()
+            user.emitResponse(streamId, response)
+            network.expectHeaderBlock(streamId)
+          }
+
+          private def expectResponseFields(block: ByteString): Unit = {
+            network.decodeHeaders(block).filterNot(_._1 == "date") shouldBe
+            Seq(":status" -> "204", "x-example" -> "value")
+            // End this block without resetting the connection's dynamic table.
+            network.decoder.endHeaderBlock() shouldBe false
+          }
+
+          // Populate the connection's dynamic table before its size changes.
+          expectResponseFields(responseHeaderBlock(1))
+
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 32)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(32)
+          val shrunkBlock = responseHeaderBlock(3)
+          // RFC 7541 section 6.3: the leading size updates use a 5-bit integer prefix.
+          shrunkBlock.take(2) shouldBe ByteString(0x3F, 0x01)
+          expectResponseFields(shrunkBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 32
+
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 4096)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(4096)
+          val restoredBlock = responseHeaderBlock(5)
+          restoredBlock.take(3) shouldBe ByteString(0x3F, 0xE1, 0x1F)
+          expectResponseFields(restoredBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 4096
+
+          // Keep the next two responses at capacity zero before restoring it again.
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 0)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(0)
+          val zeroBlock = responseHeaderBlock(7)
+          // Size update to zero, static :status, then an ordinary literal without indexing.
+          zeroBlock.take(3) shouldBe ByteString(0x20, 0x89, 0x00)
+          expectResponseFields(zeroBlock)
+          val stillZeroBlock = responseHeaderBlock(9)
+          stillZeroBlock.take(2) shouldBe ByteString(0x89, 0x00)
+          expectResponseFields(stillZeroBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 0
+
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 4096)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(4096)
+          val reenabledBlock = responseHeaderBlock(11)
+          // Re-enable the table and insert the ordinary field again instead of reusing its old entry.
+          reenabledBlock.take(5) shouldBe ByteString(0x3F, 0xE1, 0x1F, 0x89, 0x40)
+          expectResponseFields(reenabledBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 4096
+
+          val reusedBlock = responseHeaderBlock(13)
+          expectResponseFields(reusedBlock)
+          // The current dynamic index can depend on the automatically added Date field.
+          reusedBlock.head shouldBe 0x89.toByte
+          (reusedBlock(1) & 0x80) shouldBe 0x80
+        })
 
       "react on invalid SETTINGS_INITIAL_WINDOW_SIZE with FLOW_CONTROL_ERROR".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {

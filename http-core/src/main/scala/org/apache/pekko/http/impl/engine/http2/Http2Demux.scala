@@ -21,6 +21,7 @@ import scala.concurrent.duration.DurationInt
 import scala.concurrent.duration.DurationLong
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ ExecutionContext, Future, Promise }
+import scala.jdk.CollectionConverters._
 import scala.util.control.NonFatal
 
 import org.apache.pekko
@@ -44,6 +45,7 @@ import pekko.stream.Attributes
 import pekko.stream.BidiShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
+import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.{
   GraphStageLogic,
@@ -288,7 +290,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
       logic =>
 
-      import Http2Demux.{ CompletionTimeout, MaxConnectionAge }
+      import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout }
 
       def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart] =
         stage.wrapTrailingHeaders(headers)
@@ -310,6 +312,11 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
 
       private val terminationPromise = Promise[Http.HttpTerminated]()
       private var terminating: Boolean = false
+      private var clientReadClosed = false
+      private var closingClientStreams = false
+      private var unansweredAtReadCompletion = false
+      private var clientResponseAwaitingPull = false
+      override def isClientReadClosed: Boolean = clientReadClosed
       private var lastIdBeforeTermination: Int = 0
       // when the forced close of a terminating connection is due, unset while no forced close is scheduled
       private var forcedCloseDeadline: OptionVal[Deadline] = OptionVal.None
@@ -354,10 +361,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         shutdownStreamHandling()
       }
 
-      override def pushFrameOut(event: FrameEvent): Unit = {
-        pingState.onDataFrameSeen()
-        push(frameOut, event)
-      }
+      override def pushFrameOut(event: FrameEvent): Unit =
+        // A client draining after read EOF has already closed the writer, e.g. when a termination
+        // requested during the drain tries to send its GOAWAY. Nothing can be sent to the peer any more.
+        if (!clientReadClosed) {
+          pingState.onDataFrameSeen()
+          push(frameOut, event)
+        }
 
       val multiplexer: Http2Multiplexer with OutHandler = createMultiplexer(StreamPrioritizer.First)
       setHandler(frameOut, multiplexer)
@@ -379,7 +389,6 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         }
 
         pullFrameIn()
-        // applyRemoteSettings may or may not have pulled `substreamIn` already
         tryPullSubStreams()
 
         // both client and server must send a settings frame as first frame
@@ -406,35 +415,55 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         // FIXME: handle the connection closing according to the specification
       }
       private var allowReadingIncomingFrames: Boolean = true
-      override def allowReadingIncomingFrames(allow: Boolean): Unit = {
-        if (allow != allowReadingIncomingFrames)
+      override def allowReadingIncomingFrames(allow: Boolean): Unit =
+        if (allow != allowReadingIncomingFrames) {
+          allowReadingIncomingFrames = allow
           if (allow) {
             debug("Resume reading incoming frames")
-            if (!hasBeenPulled(frameIn)) pull(frameIn)
+            // Retained data can still drain after the client frame inlet has closed.
+            pullFrameIn()
           } else debug("Suspended reading incoming frames") // can't retract pending pull but that's ok
-
-        allowReadingIncomingFrames = allow
-      }
+        }
       def pullFrameIn(): Unit =
         if (allowReadingIncomingFrames && !hasBeenPulled(frameIn) && !isClosed(frameIn)) pull(frameIn)
 
-      def tryPullSubStreams(): Unit = {
-        if (!hasBeenPulled(substreamIn) && !isClosed(substreamIn)) {
-          // While we don't support PUSH_PROMISE there's only capacity control on the client
-          if (isServer) pull(substreamIn)
-          else if (hasCapacityToCreateStreams) pull(substreamIn)
+      // The stage owns the pulled request and its unmaterialized entity until admission or shutdown.
+      private var pendingSubstream: OptionVal[Http2SubStream] = OptionVal.None
+      private var resumingPendingSubstream = false
+      private lazy val resumePendingSubstream = getAsyncCallback[Unit] { _ =>
+        resumingPendingSubstream = false
+        if (!clientReadClosed && pendingSubstream.isDefined && hasCapacityToCreateStreams) {
+          val sub = pendingSubstream.get
+          pendingSubstream = OptionVal.None
+          admitOutgoingSubstream(sub)
         }
+      }
+
+      def tryPullSubStreams(): Unit = {
+        if (!clientReadClosed && !hasBeenPulled(substreamIn) && (isServer || hasCapacityToCreateStreams)) {
+          // Only clients initiate streams. One pulled request may already be waiting for capacity.
+          if (pendingSubstream.isDefined) {
+            // Capacity can return while another stream is being closed. Do not re-enter its state machine.
+            if (!resumingPendingSubstream) {
+              resumingPendingSubstream = true
+              resumePendingSubstream.invoke(())
+            }
+          } else if (!isClosed(substreamIn)) pull(substreamIn)
+        }
+      }
+
+      private def admitOutgoingSubstream(sub: Http2SubStream): Unit = {
+        handleOutgoingCreated(sub)
+        tryPullSubStreams()
       }
 
       // -----------------------------------------------------------------
       setHandler(frameIn,
         new InHandler {
 
-          override def onUpstreamFinish(): Unit = {
-            // Default stage completion completes open sub-sources before postStop can fail them.
-            if (!isServer) failOpenIncomingEntities()
-            super.onUpstreamFinish()
-          }
+          override def onUpstreamFinish(): Unit =
+            if (isServer) super.onUpstreamFinish()
+            else finishClientRead()
 
           def onPush(): Unit = {
             val frame = grab(frameIn)
@@ -461,7 +490,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
               case SettingsFrame(settings) =>
                 if (settings.nonEmpty) debug(s"Got ${settings.length} settings!")
 
-                multiplexer.applyAndAcknowledgeSettings(settings)(applyRemoteSettings(settings))
+                if (multiplexer.applyAndAcknowledgeSettings(settings)(applyRemoteSettings(settings)))
+                  tryPullSubStreams()
 
               case SettingsAckFrame(_) =>
               // Currently, we only expect an ack for the initial settings frame, sent
@@ -512,7 +542,30 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       // -----------------------------------------------------------------
       // FIXME: What if user handler doesn't pull in new substreams? Should we reject them
       //        after a while or buffer only a limited amount?
-      val bufferedSubStreamOutput = new BufferedOutlet[Http2SubStream](fromOutlet(substreamOut))
+      val bufferedSubStreamOutput = new BufferedOutlet[Http2SubStream](fromOutlet(substreamOut)) {
+        override protected def doPush(subStream: Http2SubStream): Unit = {
+          if (!isServer) clientResponseAwaitingPull = true
+          super.doPush(subStream)
+        }
+
+        override def onPull(): Unit = {
+          clientResponseAwaitingPull = false
+          super.onPull()
+          if (clientReadClosed) completeIfDone()
+        }
+
+        override def onDownstreamFinish(cause: Throwable): Unit =
+          if (!clientReadClosed) super.onDownstreamFinish(cause)
+          else {
+            // Only close streams that are still queued here; a pushed response may already have reached the application.
+            val discardedIds = buffer.iterator().asScala.map(_.streamId).toVector
+            buffer.clear()
+            closingClientStreams = true
+            try discardedIds.foreach(discardUndeliveredClientEntity)
+            finally closingClientStreams = false
+            completeIfDone()
+          }
+      }
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
           correlationAttributes: Map[AttributeKey[?], ?]): Unit =
         bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
@@ -521,8 +574,47 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       override def onAllStreamsClosed(): Unit = completeIfDone()
       override def onAllDataFlushed(): Unit = completeIfDone()
 
+      private def finishClientRead(): Unit = {
+        clientReadClosed = true
+        closingClientStreams = true
+        // The response stream and transport may end before a delivered entity has been consumed.
+        setKeepGoing(true)
+        cancelTimer(ConfigurablePing.Tick)
+        if (!isClosed(substreamIn)) cancel(substreamIn, Http2Demux.IncomingReadComplete)
+        discardPendingSubstream()
+        // Retire the writer at the same time; retained response buffers no longer need to send frames.
+        if (!isClosed(frameOut)) complete(frameOut)
+        unansweredAtReadCompletion = retainCompletedClientEntities()
+        closingClientStreams = false
+        scheduleOnce(ReadCompletionTimeout, completionTimeout)
+        completeIfDone()
+      }
+
+      private def abortClientReadDrain(): Unit = {
+        debug("HTTP/2 client response drain reached its deadline after read completion " +
+          "(the 'completion-timeout' setting or an earlier graceful close deadline).")
+        if (!isClosed(substreamOut))
+          bufferedSubStreamOutput.fail(Http2StreamHandling.ConnectionWasAbortedException)
+        shutdownStreamHandling()
+        completeStage()
+      }
+
       private def completeIfDone(): Unit = {
-        val noMoreOutgoingStreams = (terminating || isClosed(substreamIn)) && activeStreamCount() == 0
+        if (clientReadClosed) {
+          if (!closingClientStreams) {
+            if (bufferedSubStreamOutput.buffer.isEmpty && !isClosed(substreamOut)) {
+              if (!unansweredAtReadCompletion) complete(substreamOut)
+              // Failing a graph outlet can overtake an element just pushed to it. Let the response advance
+              // before failing on more demand; the drain deadline also applies if no further demand arrives.
+              else if (!clientResponseAwaitingPull)
+                fail(substreamOut, Http2StreamHandling.ConnectionWasAbortedException)
+            }
+            if (activeStreamCount() == 0 && isClosed(substreamOut)) completeStage()
+          }
+          return
+        }
+        val noMoreOutgoingStreams =
+          (terminating || (isClosed(substreamIn) && pendingSubstream.isEmpty)) && activeStreamCount() == 0
         def allOutgoingDataFlushed = isClosed(frameOut) || multiplexer.hasFlushedAllData
         if (noMoreOutgoingStreams && allOutgoingDataFlushed) {
           log.debug("Closing connection after all streams are done and all data has been flushed.")
@@ -550,9 +642,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         new InHandler {
           def onPush(): Unit = {
             val sub = grab(substreamIn)
-            handleOutgoingCreated(sub)
-            // Once the incoming stream is handled, we decide if we need to pull more.
-            tryPullSubStreams()
+            // SETTINGS can lower the peer's limit after we have pulled. Keep that single request until
+            // a SETTINGS update or a closed stream permits opening it.
+            if (isServer || hasCapacityToCreateStreams) admitOutgoingSubstream(sub)
+            else pendingSubstream = OptionVal.Some(sub)
           }
 
           override def onUpstreamFinish(): Unit =
@@ -597,8 +690,6 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
             multiplexer.updateMaxFrameSize(value)
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, value) =>
             setMaxConcurrentStreams(value)
-            // once maxConcurrentStreams is updated, see if we can pull again
-            tryPullSubStreams()
           case Setting(id, value) =>
             debug(s"Ignoring setting $id -> $value (in Demux)")
         }
@@ -629,6 +720,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
             debug("Connection reached the configured max-connection-age, closing it gracefully")
             triggerTermination(maxConnectionAgeGrace)
           }
+        case ReadCompletionTimeout =>
+          abortClientReadDrain()
+        case CompletionTimeout if clientReadClosed =>
+          abortClientReadDrain()
         case CompletionTimeout =>
           if (isServer)
             info(
@@ -641,9 +736,26 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
           completeStage()
       }
 
+      private def discardPendingSubstream(): Unit = {
+        if (pendingSubstream.isDefined) {
+          val sub = pendingSubstream.get
+          pendingSubstream = OptionVal.None
+          // Admission never materialized this entity. Cancel its source in a separate graph.
+          try sub.data.foreach(_.runWith(Sink.cancelled)(materializer))
+          catch {
+            case NonFatal(ex) =>
+              log.debug("Could not cancel the pending HTTP/2 request entity during connection shutdown: {}",
+                ex.getClass.getSimpleName)
+          }
+        }
+      }
+
       override def postStop(): Unit = {
-        shutdownStreamHandling()
-        terminationPromise.success(Http.HttpConnectionTerminated)
+        try discardPendingSubstream()
+        finally {
+          shutdownStreamHandling()
+          terminationPromise.success(Http.HttpConnectionTerminated)
+        }
       }
     }
     (Logic, Logic)
@@ -655,6 +767,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
  */
 @InternalApi
 private[pekko] object Http2Demux {
+  case object IncomingReadComplete
+      extends RuntimeException("HTTP/2 peer completed its input") with scala.util.control.NoStackTrace
+
   case object CompletionTimeout
+  case object ReadCompletionTimeout
   case object MaxConnectionAge
 }

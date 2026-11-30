@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.impl.model.parser
 
-import java.time.{ Instant, LocalDateTime, ZoneOffset }
+import java.time.{ Instant, LocalDateTime, YearMonth, ZoneOffset }
 
 import scala.collection.immutable.TreeMap
 
@@ -25,6 +25,8 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
 
 private[parser] trait CommonRules extends StringBuilding { this: Parser =>
+  protected def hasCapturedFieldWhitespace: Boolean
+  protected def appendQuotedFieldChar(allowTabs: Boolean): Rule0
   protected def maxCommentParsingDepth: Int
   protected def markTimeDependentDate(): Unit = ()
   protected def rfc850Now: Instant = Instant.now()
@@ -32,15 +34,15 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   import CharacterClasses._
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7230#section-1.2 referencing
-  // http://tools.ietf.org/html/rfc5234#appendix-B.1
+  // ABNF core rules: https://www.rfc-editor.org/rfc/rfc5234.html#appendix-B.1
   // ******************************************************************************************
   def CRLF = rule { CR ~ LF }
 
   def OCTET = rule { ANY }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7230#section-3.2.3
+  // Whitespace: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.3
+  // See https://www.rfc-editor.org/rfc/rfc9112.html#section-5.2 for obsolete HTTP/1 line folding.
   // ******************************************************************************************
 
   def OWS = rule { zeroOrMore(optional(CRLF) ~ oneOrMore(WSP)) } // extended with `obs-fold`
@@ -48,15 +50,24 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def RWS = rule { oneOrMore(optional(CRLF) ~ oneOrMore(WSP)) } // extended with `obs-fold`
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7230#section-3.2.6
+  // RFC 9110 sections 5.6.2, 5.6.4, and 5.6.5: tokens, quoted strings, and comments.
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.2
   // ******************************************************************************************
   def word = rule { token | `quoted-string` }
 
   def token: Rule1[String] = rule { capture(token0) ~ OWS }
 
   def `quoted-string`: Rule1[String] = rule {
-    DQUOTE ~ clearSB() ~ zeroOrMore(qdtext ~ appendSB() | `quoted-pair`) ~ push(sb.toString) ~ DQUOTE ~ OWS
+    DQUOTE ~ clearSB() ~ `quoted-string-content` ~ push(sb.toString) ~ DQUOTE ~ OWS
   }
+
+  private def `quoted-string-content`: Rule0 =
+    if (hasCapturedFieldWhitespace) {
+      rule {
+        zeroOrMore(
+          qdtext ~ appendQuotedFieldChar(true) | '\\' ~ (`quotable-base` | `obs-text`) ~ appendQuotedFieldChar(true))
+      }
+    } else rule { zeroOrMore(qdtext ~ appendSB() | `quoted-pair`) }
 
   def qdtext = rule { `qdtext-base` | `obs-text` }
 
@@ -86,7 +97,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def `quoted-cpair` = `quoted-pair`
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7234#section-5.3
+  // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.3
   // ******************************************************************************************
 
   def `expires-date`: Rule1[DateTime] = rule {
@@ -98,19 +109,28 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // but more lenient where we have already seen differing implementations in the field
   // ******************************************************************************************
 
-  def `HTTP-date`: Rule1[DateTime] = rule {
-    (`rfc850-date` | `legacy-HTTP-date`) ~ OWS
+  def `HTTP-date`: Rule1[DateTime] = rule { parseHttpDate(normalizeLeapSecond = false) }
+
+  // Only Date opts in. The other date-valued headers and cookie expiry keep their existing behavior.
+  def dateHeaderValue: Rule1[DateTime] = rule { parseHttpDate(normalizeLeapSecond = true) }
+
+  private def parseHttpDate(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
+    (`rfc850-date`(normalizeLeapSecond) |
+    `legacy-HTTP-date`(allowNormalizedAsctimeDay = true, normalizeLeapSecond = normalizeLeapSecond)) ~ OWS
   }
 
-  private def `legacy-HTTP-date`: Rule1[DateTime] = rule {
-    `IMF-fixdate` | `asctime-date` | '0' ~ push(DateTime.MinValue)
-  }
+  private def `legacy-HTTP-date`(allowNormalizedAsctimeDay: Boolean, normalizeLeapSecond: Boolean): Rule1[DateTime] =
+    rule {
+      `IMF-fixdate`(normalizeLeapSecond) | parseAsctimeDate(allowNormalizedAsctimeDay, normalizeLeapSecond) |
+      '0' ~ push(DateTime.MinValue)
+    }
 
   // `cookie-IMF-fixdate` below is a copy of this rule for cookie Expires dates: keep the two in sync when
   // the date shape changes.
-  def `IMF-fixdate` = rule { // mixture of the spec-ed `IMF-fixdate` and `rfc850-date`
+  private def `IMF-fixdate`(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
     (`day-name-l` | `day-name`) ~ ", " ~ (date1 | date2) ~ ' ' ~ `time-of-day` ~ ' ' ~ ("GMT" | "UTC") ~> {
-      (wkday, day, month, year, hour, min, sec) => createDateTime(year, month, day, hour, min, sec, wkday)
+      (wkday, day, month, year, hour, min, sec) =>
+        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
     }
   }
 
@@ -138,9 +158,9 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def minute = rule { digit2 }
   def second = rule { digit2 }
 
-  private def `rfc850-date` = rule {
+  private def `rfc850-date`(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
     `day-name-l` ~ ", " ~ digit2 ~ '-' ~ month ~ '-' ~ digit2 ~ ' ' ~ `time-of-day` ~ " GMT" ~> {
-      (wkday, day, month, twoDigitYear, hour, min, sec) =>
+      (wkday: Int, day: Int, month: Int, twoDigitYear: Int, hour: Int, min: Int, sec: Int) =>
         markTimeDependentDate()
         val cutoff = LocalDateTime.ofInstant(rfc850Now, ZoneOffset.UTC).plusYears(50)
         val recentYear = cutoff.getYear - Math.floorMod(cutoff.getYear - twoDigitYear, 100)
@@ -150,7 +170,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
           withinYear(month, day, hour, min, sec) > withinYear(
             cutoff.getMonthValue, cutoff.getDayOfMonth, cutoff.getHour, cutoff.getMinute, cutoff.getSecond)
         val year = if (beyondCutoff) recentYear - 100 else recentYear
-        createDateTime(year, month, day, hour, min, sec, wkday)
+        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
     }
   }
 
@@ -161,21 +181,23 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     "Sunday" ~ push(0) | "Monday" ~ push(1) | "Tuesday" ~ push(2) | "Wednesday" ~ push(3) | "Thursday" ~ push(4) |
     "Friday" ~ push(5) | "Saturday" ~ push(6))
 
-  // `cookie-asctime-date` below is a copy of this rule for cookie Expires dates: keep the two in sync when
-  // the date shape changes.
-  def `asctime-date` = rule {
-    `day-name` ~ ' ' ~ date3 ~ ' ' ~ `time-of-day` ~ ' ' ~ year ~> {
-      (wkday, month, day, hour, min, sec, year) => createDateTime(year, month, day, hour, min, sec, wkday)
+  private def parseAsctimeDate(allowNormalizedDay: Boolean, normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
+    // HttpHeader.parse normalizes the space padding before a one-digit asctime day.
+    // Only the HTTP-date rule accepts that normalized form, not the cookie expiry fallback.
+    `day-name` ~ ' ' ~
+    (date3 | test(allowNormalizedDay) ~ month ~ ' ' ~ digit) ~ ' ' ~ `time-of-day` ~ ' ' ~ year ~> {
+      (wkday, month, day, hour, min, sec, year) =>
+        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
     }
   }
 
   def date3 = rule { month ~ ' ' ~ (digit2 | ' ' ~ digit) }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7231#section-5.3.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2
   // ******************************************************************************************
 
-  def weight = rule { ws(';') ~ ws('q') ~ ws('=') ~ qvalue } // a bit more lenient than the spec
+  def weight = rule { ws(';') ~ anyOf("qQ") ~ OWS ~ ws('=') ~ qvalue } // also allow whitespace around '='
 
   def qvalue = rule { // a bit more lenient than the spec
     capture('0' ~ optional('.' ~ zeroOrMore(DIGIT))
@@ -184,7 +206,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7231#section-3.1.1.1
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.1
   // ******************************************************************************************
 
   // RFC 9110 sections 5.6.6 and 8.3.1: parameter slots may be empty. Shared by `Content-Type` and the `type`
@@ -245,13 +267,13 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7234#section-1.2.1
+  // https://www.rfc-editor.org/rfc/rfc9111.html#section-1.2.2
   // ******************************************************************************************
 
   def `delta-seconds` = rule { longNumberCappedAtIntMaxValue }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7232#section-2.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3
   // ******************************************************************************************
 
   def `entity-tag` = rule {
@@ -261,7 +283,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def `opaque-tag` = rule { '"' ~ capture(zeroOrMore(`etagc-base` | `obs-text`)) ~ '"' }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7235#section-2.1
+  // RFC 9110 sections 11.2 through 11.4: authentication parameters, challenges, and credentials.
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.2
   // ******************************************************************************************
   def credentials = rule {
     `basic-credential-def` | `oauth2-bearer-token` | `generic-credentials`
@@ -329,7 +352,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // Cookie receivers accept one or two digits per time component and interpret dates as UTC (RFC 6265, section 5.1.1).
   // Keep this separate from HTTP-date: this only extends the existing date shapes, not the full token algorithm.
   def `cookie-expires-date`: Rule1[DateTime] = rule {
-    (`cookie-IMF-fixdate` | `cookie-asctime-date` | `legacy-HTTP-date` |
+    (`cookie-IMF-fixdate` | `cookie-asctime-date` |
+    `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, normalizeLeapSecond = false) |
     zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
@@ -371,7 +395,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     }
   }
 
-  // Copy of `asctime-date` with cookie-specific month names, time width and an optional ` -0000` zone.
+  // Like `parseAsctimeDate`, but with cookie-specific month names, time width and an optional ` -0000` zone.
   def `cookie-asctime-date` = rule {
     `day-name` ~ ' ' ~ `cookie-date3` ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~ year ~ optional(" -0000") ~> {
       (wkday, month, day, hour, min, sec, year) => createDateTime(year, month, day, hour, min, sec, wkday)
@@ -449,7 +473,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7233#appendix-D
+  // Byte ranges: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.1.2
+  // Content-Range: https://www.rfc-editor.org/rfc/rfc9110.html#section-14.4
   // ******************************************************************************************
 
   def `byte-content-range` = rule { `bytes-unit` ~ (`byte-range-resp` | `unsatisfied-range`) }
@@ -472,7 +497,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   def `byte-ranges-specifier` = rule { `bytes-unit` ~ ws('=') ~ `byte-range-set` }
 
-  def `bytes-unit` = rule { "bytes" ~ OWS ~ push(RangeUnits.Bytes) }
+  // Preserve the existing lowercase path; new case variants must match a whole unit name.
+  def `bytes-unit` = rule { ("bytes" | ignoreCase("bytes") ~ !tchar) ~ OWS ~ push(RangeUnits.Bytes) }
 
   def `complete-length` = rule { longNumberCapped }
 
@@ -490,7 +516,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   def `other-ranges-specifier` = rule { `other-range-unit` ~ ws('=') ~ `other-range-set` }
 
-  def `range-unit` = rule { `bytes-unit` | `other-range-unit` }
+  // Accept-Ranges also accepts extension units, so a built-in name must match the whole token.
+  def `range-unit` = rule { `bytes-unit` ~ !tchar | `other-range-unit` }
 
   def `suffix-byte-range-spec` = rule { '-' ~ `suffix-length` ~> (ByteRange.suffix(_)) }
 
@@ -499,7 +526,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def `unsatisfied-range` = rule { '*' ~ '/' ~ `complete-length` ~> (ContentRange.Unsatisfiable(_)) }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7231#section-5.5.3
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5
   // ******************************************************************************************
 
   def product = rule { token ~ (ws('/') ~ `product-version` | push("")) }
@@ -516,7 +543,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   // ******************************************************************************************
-  // http://tools.ietf.org/html/rfc7230#section-4
+  // HTTP/1 transfer codings: https://www.rfc-editor.org/rfc/rfc9112.html#section-7
+  // TE also recognizes the separate trailers token: https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.4
   // ******************************************************************************************
 
   def `transfer-coding` = rule(
@@ -569,8 +597,22 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   private def digitInt(c: Char): Int = c - '0'
 
-  private def createDateTime(year: Int, month: Int, day: Int, hour: Int, min: Int, sec: Int, wkday: Int) = {
-    val dt = DateTime(year, month, day, hour, min, sec)
+  private def createDateTime(
+      year: Int,
+      month: Int,
+      day: Int,
+      hour: Int,
+      min: Int,
+      sec: Int,
+      wkday: Int,
+      normalizeLeapSecond: Boolean = false): DateTime = {
+    // A positive UTC leap second belongs at the end of a month. DateTime represents ordinary epoch
+    // seconds, so retain the same calendar day and use its last representable second.
+    val normalizedSecond =
+      if (sec == 60 && normalizeLeapSecond && hour == 23 && min == 59 && year >= 1972 &&
+        day == YearMonth.of(year, month).lengthOfMonth) 59
+      else sec
+    val dt = DateTime(year, month, day, hour, min, normalizedSecond)
     if (dt.weekday != wkday)
       throw ParsingException(s"Illegal weekday in date $dt: is '${DateTime.weekday(wkday)}' but " +
         s"should be '${DateTime.weekday(dt.weekday)}'")

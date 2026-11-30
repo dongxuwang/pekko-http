@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.server.directives
 
 import org.apache.pekko
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpRequest, StatusCodes }
+import pekko.http.scaladsl.model.headers.Allow
 import pekko.http.scaladsl.server._
 import pekko.stream.scaladsl.Source
 
@@ -26,11 +27,37 @@ class MethodDirectivesSpec extends RoutingSpec {
     "block POST requests" in {
       Post() ~> getOrPut ~> check { handled shouldEqual false }
     }
+    "include the allowed methods in a sealed 405 response" in {
+      Post() ~> Route.seal(getOrPut) ~> check {
+        status shouldEqual StatusCodes.MethodNotAllowed
+        header[Allow].map(_.methods.toSet) shouldEqual Some(Set(HttpMethods.GET, HttpMethods.PUT))
+      }
+    }
     "let GET requests pass" in {
       Get() ~> getOrPut ~> check { response shouldEqual Ok }
     }
     "let PUT requests pass" in {
       Put() ~> getOrPut ~> check { response shouldEqual Ok }
+    }
+  }
+
+  "a 405 response" should {
+    import pekko.http.scaladsl.model.{ HttpMethod, HttpProtocols }
+
+    "preserve an explicitly empty Allow on an HTTP/1.1 405 response" in {
+      val disabledResource = path("disabled") {
+        respondWithHeader(Allow()) {
+          complete(StatusCodes.MethodNotAllowed, "Resource temporarily disabled")
+        }
+      }
+
+      Get("/disabled") ~!> disabledResource ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.MethodNotAllowed
+        headers.count(_.is("allow")) shouldEqual 1
+        header[Allow].map(_.methods) shouldEqual Some(Seq.empty[HttpMethod])
+        responseAs[String] shouldEqual "Resource temporarily disabled"
+      }
     }
   }
 
@@ -93,6 +120,41 @@ class MethodDirectivesSpec extends RoutingSpec {
         get { complete("GET") } ~
         put { complete("PUT") }
       } ~> check { status shouldEqual StatusCodes.NotImplemented }
+    }
+  }
+
+  "resource-local Allow" should {
+    "advertise only the target resource's methods on HTTP/1.1 OPTIONS and a default 405" in {
+      import pekko.http.scaladsl.model.HttpProtocols
+
+      val route =
+        path("report") {
+          get { complete("report") } ~
+          put { complete("updated report") } ~
+          options {
+            respondWithHeader(Allow(HttpMethods.GET, HttpMethods.PUT, HttpMethods.OPTIONS)) {
+              complete("report capabilities")
+            }
+          }
+        } ~ path("archive") {
+          post { complete("archived report") }
+        }
+      val expectedMethods = Some(Set("GET", "PUT", "OPTIONS"))
+
+      Options("/report") ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.OK
+        headers.count(_.is("allow")) shouldEqual 1
+        header[Allow].map(_.methods.map(_.value).toSet) shouldEqual expectedMethods
+        responseAs[String] shouldEqual "report capabilities"
+      }
+      Post("/report") ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.MethodNotAllowed
+        headers.count(_.is("allow")) shouldEqual 1
+        header[Allow].map(_.methods.map(_.value).toSet) shouldEqual expectedMethods
+        responseAs[String] should startWith("HTTP method not allowed")
+      }
     }
   }
 

@@ -59,6 +59,11 @@ public enum Coder {
         underlying.encodeMessage((org.apache.pekko.http.scaladsl.model.HttpMessage) message);
   }
 
+  /**
+   * Decodes one layer of the response only when this coder matches its outermost content coding.
+   * Any remaining content codings are kept in their original order. A response without a matching
+   * outermost coding is returned unchanged.
+   */
   public HttpResponse decodeMessage(HttpResponse message) {
     return (HttpResponse)
         underlying.decodeMessage((org.apache.pekko.http.scaladsl.model.HttpMessage) message);
@@ -83,10 +88,12 @@ public enum Coder {
    * given, {@link #Gzip}, {@link #Deflate} and {@link #NoCoding} are used; {@link #Zstd} has to be
    * given explicitly.
    *
-   * <p>The response is returned unchanged if it has no {@code Content-Encoding} header, if none of
-   * {@code coders} matches its encoding, or if the header lists more than one encoding. In the last
-   * two cases the {@code Content-Encoding} header is kept, so {@code response.encoding()} shows
-   * that the entity is still encoded.
+   * <p>A gzip coder, such as {@link #Gzip}, matches a single {@code gzip} or {@code x-gzip}
+   * response coding in a modeled or application-supplied raw {@code Content-Encoding} header.
+   *
+   * <p>The response is returned unchanged, with its original headers and entity, if it has no
+   * {@code Content-Encoding} header, if none of {@code coders} matches its encoding, or if more
+   * than one Content-Encoding field or coding is present.
    *
    * @since 2.0.0
    */
@@ -98,7 +105,8 @@ public enum Coder {
 
   /**
    * Decodes the request with the one of {@code coders} whose encoding matches the request's {@code
-   * Content-Encoding} header, see {@link #decodeResponse(HttpResponse, Coder...)}.
+   * Content-Encoding} header, see {@link #decodeResponse(HttpResponse, Coder...)}. The
+   * response-only {@code x-gzip} fallback does not apply to requests.
    *
    * @since 2.0.0
    */

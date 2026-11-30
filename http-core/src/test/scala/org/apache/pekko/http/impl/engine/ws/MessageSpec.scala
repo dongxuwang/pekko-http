@@ -22,7 +22,7 @@ import pekko.NotUsed
 import pekko.http.scaladsl.model.ws._
 import Protocol.Opcode
 import pekko.http.impl.settings.WebSocketSettingsImpl
-import pekko.http.impl.util.{ LogByteStringTools, PekkoSpecWithMaterializer }
+import pekko.http.impl.util.{ AddFutureAwaitResult, LogByteStringTools, PekkoSpecWithMaterializer }
 import pekko.http.scaladsl.settings.WebSocketSettings
 import pekko.stream.OverflowStrategy
 import pekko.stream.scaladsl._
@@ -51,12 +51,91 @@ class MessageSpec extends PekkoSpecWithMaterializer(
 
   "The WebSocket implementation should" should {
     "collect messages from frames" should {
+      for {
+        server <- Seq(false, true)
+        opcode <- Seq(Opcode.Text, Opcode.Binary)
+        (size, lengthMarker, extendedBytes) <- Seq((125, 125, 0), (126, 126, 2), (65535, 126, 2), (65536, 127, 8))
+      } {
+        val role = if (server) "server" else "client"
+        s"decode a complete $opcode frame at the payload length boundary of $size bytes ($role)" in new TestSetup {
+          protected def serverSide: Boolean = server
+
+          try {
+            val payload = ByteString.fromArray(Array.tabulate[Byte](size) { i =>
+              if (opcode == Opcode.Text) ('a' + i % 26).toByte
+              else (i * 73 + 211).toByte
+            })
+            val mask = Option.when(server)(0x39A5C271)
+            val maskBytes = mask.fold(ByteString.empty)(intBE)
+            // Use the byte-wise RFC masking rule as the peer's oracle, not the receiver's masking routine.
+            val wirePayload =
+              if (server) ByteString.fromArray(Array.tabulate[Byte](size)(i =>
+                (payload(i) ^ maskBytes(i % 4)).toByte))
+              else payload
+            val frame = FrameEvent.fullFrame(opcode, mask, wirePayload, fin = true)
+            val wire = Await.result(Source.single(frame).via(new FrameEventRenderer).runWith(Sink.head), 3.seconds)
+
+            wire.size shouldBe (2 + extendedBytes + maskBytes.size + payload.size)
+            wire(0) shouldBe (Protocol.FIN_MASK | opcode.code).toByte
+            (wire(1) & Protocol.LENGTH_MASK) shouldBe lengthMarker
+            ((wire(1) & Protocol.MASK_MASK) != 0) shouldBe server
+            if (extendedBytes > 0) {
+              val wireLength = wire.slice(2, 2 + extendedBytes).foldLeft(0L)((n, b) => (n << 8) | (b & 0xFF))
+              wireLength shouldBe size.toLong
+            }
+            wire.slice(2 + extendedBytes, 2 + extendedBytes + maskBytes.size) shouldBe maskBytes
+
+            pushInput(wire)
+            val expected =
+              if (opcode == Opcode.Text) TextMessage.Strict(payload.utf8String)
+              else BinaryMessage.Strict(payload)
+            expectMessage(expected)
+          } finally {
+            messageIn.cancel()
+            netOut.cancel()
+          }
+        }
+      }
+
       "for binary messages" should {
         "for an empty message" in new ClientTestSetup {
           val input = frameHeader(Opcode.Binary, 0, fin = true)
 
           pushInput(input)
           expectMessage(BinaryMessage.Strict(ByteString.empty))
+        }
+        for {
+          server <- Seq(false, true)
+          payload <- Seq(ByteString.empty, ByteString("payload"))
+        } {
+          val side = if (server) "server side, masked" else "client side"
+          val description = if (payload.isEmpty) "an empty" else "a nonempty"
+          s"deliver $description fragmented binary message with an empty final continuation ($side)" in new TestSetup {
+            protected def serverSide: Boolean = server
+
+            def frame(opcode: Opcode, payload: ByteString, fin: Boolean): FrameStart = {
+              val mask = if (server) Some(Random.nextInt()) else None
+              FrameEvent.fullFrame(opcode, mask, FrameEventParser.mask(payload, mask), fin)
+            }
+
+            try {
+              val next = ByteString("next")
+              val bytes = Source(List(
+                frame(Opcode.Binary, payload, fin = false),
+                frame(Opcode.Continuation, ByteString.empty, fin = true),
+                frame(Opcode.Binary, next, fin = true)))
+                .via(new FrameEventRenderer)
+                .runFold(ByteString.empty)(_ ++ _)
+              pushInput(Await.result(bytes, 3.seconds))
+
+              Await.result(expectBinaryMessage().toStrict(3.seconds), 3.seconds) shouldBe
+              BinaryMessage.Strict(payload)
+              expectBinaryMessage(BinaryMessage.Strict(next))
+            } finally {
+              try messageIn.cancel()
+              finally netOut.cancel()
+            }
+          }
         }
         "for one complete, strict, single frame message" in new ClientTestSetup {
           val data = ByteString("abcdef", "ASCII")
@@ -115,6 +194,41 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           sub.expectNext(data2)
           s.request(1)
           sub.expectComplete()
+        }
+        "keep a fragmented client binary message separate from interleaved ping and pong frames" in
+        new ClientTestSetup {
+          val first = ByteString("first")
+          val last = ByteString("last")
+          val ping = ByteString("ping")
+          val unsolicitedPong = ByteString("heartbeat")
+
+          try {
+            pushInput(frame(Opcode.Binary, first, fin = false, mask = false))
+            val body = expectBinaryMessage().dataStream.runWith(TestSink[ByteString]())
+            body.request(3).expectNext(first)
+
+            pushInput(
+              frame(Opcode.Ping, ping, fin = true, mask = false) ++
+              frame(Opcode.Pong, unsolicitedPong, fin = true, mask = false) ++
+              frame(Opcode.Continuation, last, fin = true, mask = false))
+
+            val mask = expectFrameHeaderOnNetwork(Opcode.Pong, ping.size, fin = true)
+              .getOrElse(fail("Expected the client Pong to be masked"))
+            netOut.expectBytes(maskedBytes(ping, mask)._1)
+            body.expectNext(last)
+            body.expectComplete()
+
+            // A normal close bounds both streams without polling for unexpected messages or frames.
+            pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = false))
+            expectComplete(messageIn)
+            messageOut.sendComplete()
+            expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+            netIn.sendComplete()
+            netOut.expectComplete()
+          } finally {
+            messageIn.cancel()
+            netOut.cancel()
+          }
         }
         "for several messages" in new ClientTestSetup {
           val data1 = ByteString("abc", "ASCII")
@@ -309,25 +423,24 @@ class MessageSpec extends PekkoSpecWithMaterializer(
             messageIn.expectNoMessage(100.millis)
           }
         }
-        "unmask masked input on the server side" in new ServerTestSetup {
-          val mask = Random.nextInt()
-          val (data, _) = maskedUTF8("äbcdef€", mask)
-          val data1 = data.take(3)
-          val data2 = data.drop(3)
-          val header = frameHeader(Opcode.Binary, data.size, fin = true, mask = Some(mask))
+        "decode a masked UTF-8 text frame across network chunks on the server side" in new ServerTestSetup {
+          val mask = 0x12345678
+          val (data, _) = maskedUTF8("bäcdef€", mask)
+          val header = frameHeader(Opcode.Text, data.size, fin = true, mask = Some(mask))
 
-          pushInput(header ++ data1)
-          val dataSource = expectBinaryMessage().dataStream
-          val sub = TestSubscriber.manualProbe[ByteString]()
-          dataSource.runWith(Sink.fromSubscriber(sub))
-          val s = sub.expectSubscription()
-          s.request(2)
-          sub.expectNext(ByteString("äb", UTF_8))
+          try {
+            // The first chunk ends inside the two-byte character, but starts with a complete ASCII character.
+            pushInput(header ++ data.take(2))
+            val text = expectTextMessage().textStream.runWith(TestSink[String]())
+            text.request(3).expectNext("b")
 
-          pushInput(data2)
-          sub.expectNext(ByteString("cdef€", UTF_8))
-          s.request(1)
-          sub.expectComplete()
+            pushInput(data.drop(2))
+            text.expectNext("äcdef€")
+            text.expectComplete()
+          } finally {
+            messageIn.cancel()
+            netOut.cancel()
+          }
         }
         "unmask masked input on the server side for empty frame" in new ServerTestSetup {
           val mask = Random.nextInt()
@@ -369,10 +482,60 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         pushMessage(BinaryMessage(Source.empty[ByteString]))
         expectMaskedFrameOnNetwork(Opcode.Binary, ByteString.empty, fin = true)
       }
+      "draw a separate mask for each outbound client frame" in new ClientTestSetup {
+        private lazy val maskDraws = new AtomicInteger(0)
+
+        override protected def websocketSettings: WebSocketSettings =
+          super.websocketSettings.withRandomFactoryFactory(() =>
+            new java.util.Random(0L) {
+              override def nextInt(): Int =
+                if (maskDraws.getAndIncrement() == 0) 0x10203040 else 0x50607080
+            })
+
+        val message = BinaryMessage(ByteString("test"))
+        try {
+          // Each literal frame includes the masked bit, the selected key and the masked payload.
+          pushMessage(message)
+          netOut.expectBytes(ByteString(0x82, 0x84, 0x10, 0x20, 0x30, 0x40, 0x64, 0x45, 0x43, 0x34))
+          maskDraws.get() shouldBe 1
+
+          pushMessage(message)
+          netOut.expectBytes(ByteString(0x82, 0x84, 0x50, 0x60, 0x70, 0x80, 0x24, 0x05, 0x03, 0xF4))
+          maskDraws.get() shouldBe 2
+        } finally {
+          try messageIn.cancel()
+          finally netOut.cancel()
+        }
+      }
       "retain a single zero-byte binary chunk" in new ServerTestSetup {
         pushMessage(BinaryMessage(Source.single(ByteString.empty)))
         expectFrameOnNetwork(Opcode.Binary, ByteString.empty, fin = false)
         expectFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
+      }
+      "finish a streamed message before rendering the next strict message" in {
+        val chunks = Source(List(ByteString("first"), ByteString("last")))
+        val frames = Source(List[Message](BinaryMessage(chunks), TextMessage("next")))
+          .via(MessageToFrameRenderer.create(serverSide = true))
+          .runWith(TestSink[FrameStart]())
+
+        def expectMessage(opcode: Opcode, expected: ByteString): Unit = {
+          val payload = ByteString.newBuilder
+          var frame = frames.request(1).expectNext()
+          frame.header.opcode shouldBe opcode
+          payload ++= frame.data
+          while (!frame.header.fin) {
+            frame = frames.request(1).expectNext()
+            frame.header.opcode shouldBe Opcode.Continuation
+            payload ++= frame.data
+          }
+          payload.result() shouldBe expected
+        }
+
+        try {
+          expectMessage(Opcode.Binary, ByteString("firstlast"))
+          expectMessage(Opcode.Text, ByteString("next"))
+          frames.request(1).expectComplete()
+        } finally frames.cancel()
       }
       "not send a final frame when a streamed message fails" in {
         val error = new IllegalStateException("application message failed")
@@ -443,6 +606,50 @@ class MessageSpec extends PekkoSpecWithMaterializer(
 
           sub.sendComplete()
           expectFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
+        }
+        "send a masked Pong while an outbound binary message is waiting for its next fragment" in
+        new ClientTestSetup {
+          override def websocketSettings: WebSocketSettings =
+            super.websocketSettings.withRandomFactoryFactory(() =>
+              new java.util.Random {
+                override def nextInt(): Int = 0xD4D95138
+              })
+
+          val first = ByteString("first")
+          val next = ByteString("second")
+          val ping = ByteString("ping")
+          val tail = Promise[ByteString]()
+
+          def expectClientFrame(opcode: Opcode, data: ByteString, fin: Boolean): Unit = {
+            val mask = expectFrameHeaderOnNetwork(opcode, data.size, fin)
+              .getOrElse(fail(s"Expected the client $opcode frame to be masked"))
+            netOut.expectBytes(maskedBytes(data, mask)._1)
+          }
+
+          try {
+            pushMessage(BinaryMessage(Source.single(first).concat(Source.future(tail.future))))
+            expectClientFrame(Opcode.Binary, first, fin = false)
+
+            pushInput(frame(Opcode.Ping, ping, fin = true, mask = false))
+            // The fixed test key masks the ASCII "ping" to a4 b0 3f 5f, regardless of earlier frames.
+            expectFrameHeaderOnNetwork(Opcode.Pong, ping.size, fin = true) shouldBe Some(0xD4D95138)
+            netOut.expectBytes(ByteString(0xA4, 0xB0, 0x3F, 0x5F))
+
+            tail.success(next)
+            expectClientFrame(Opcode.Continuation, next, fin = false)
+            expectClientFrame(Opcode.Continuation, ByteString.empty, fin = true)
+
+            pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = false))
+            expectComplete(messageIn)
+            messageOut.sendComplete()
+            expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+            netIn.sendComplete()
+            netOut.expectComplete()
+          } finally {
+            tail.trySuccess(next)
+            messageIn.cancel()
+            netOut.cancel()
+          }
         }
         "and mask input on the client side for empty frame" in new ClientTestSetup {
           pushMessage(BinaryMessage(ByteString.empty))
@@ -540,6 +747,35 @@ class MessageSpec extends PekkoSpecWithMaterializer(
 
         pushInput(input)
         expectMaskedFrameOnNetwork(Opcode.Pong, ByteString("abcdef"), fin = true)
+      }
+      for (server <- Seq(false, true)) {
+        val role = if (server) "server" else "client"
+        s"respond to an empty ping with an empty pong ($role)" in new TestSetup {
+          protected def serverSide: Boolean = server
+
+          try {
+            val ping =
+              if (server) ByteString(0x89, 0x80, 0x01, 0x23, 0x45, 0x67)
+              else ByteString(0x89, 0x00)
+            pushInput(ping)
+
+            // An empty client Pong still carries a four-byte masking key.
+            if (server) expectNetworkData(2) shouldBe ByteString(0x8A, 0x00)
+            else expectNetworkData(6).take(2) shouldBe ByteString(0x8A, 0x80)
+          } finally {
+            messageIn.cancel()
+            netOut.cancel()
+          }
+        }
+      }
+      "respond to a ping with a 125-byte payload on the server side" in new ServerTestSetup {
+        val data = ByteString("a" * 125)
+
+        pushInput(frame(Opcode.Ping, data, fin = true, mask = true))
+
+        // Final, unmasked Pong with 125 encoded directly in the 7-bit length field.
+        expectNetworkData(2) shouldBe ByteString(0x8A, 0x7D)
+        expectNetworkData(data.length) shouldBe data
       }
       "respond to ping frames interleaved with data frames (without mixing frame data)" in new ServerTestSetup {
         // receive multi-frame message
@@ -649,6 +885,24 @@ class MessageSpec extends PekkoSpecWithMaterializer(
       }
     }
     "provide close behavior" should {
+      "preserve a normal Close reason split inside a UTF-8 character by transport reads" in {
+        val reason = "À bientôt"
+        val reasonSize = ByteString(reason, "UTF-8").size
+        ByteString(reason.take(1), "UTF-8").size shouldBe 2
+
+        val result = Source.single(FrameEvent.closeFrame(1000, reason))
+          .via(new FrameEventRenderer)
+          .mapConcat { wire =>
+            // The server sent one complete Close frame. Split its bytes, not the WebSocket frame.
+            val splitAt = wire.size - reasonSize + 1
+            List(wire.take(splitAt), wire.drop(splitAt))
+          }
+          .via(FrameEventParser)
+          .via(FrameHandler.create(server = false))
+          .runWith(Sink.seq)
+
+        result.awaitResult(3.seconds.dilated) shouldBe Seq(FrameHandler.PeerClosed(Some(1000), reason))
+      }
       "after receiving regular close frame when idle (user closes immediately)" in new ServerTestSetup {
         pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = true))
         expectComplete(messageIn)

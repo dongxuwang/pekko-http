@@ -14,6 +14,7 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.io.IOException
+import java.net.InetSocketAddress
 import javax.net.ssl.SSLContext
 
 import scala.concurrent.ExecutionContext
@@ -24,6 +25,7 @@ import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.NotUsed
+import pekko.actor.ActorSystem
 import pekko.event.Logging
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
@@ -34,6 +36,8 @@ import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.LogByteStringTools
 import pekko.http.impl.util.PekkoSpecWithMaterializer
+import pekko.http.scaladsl.ClientTransport
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.client.RequestBuilding.Post
 import pekko.http.scaladsl.model._
@@ -52,7 +56,7 @@ import pekko.http.scaladsl.model.headers.{
   RawHeader
 }
 import pekko.http.scaladsl.model.headers.CacheDirectives._
-import pekko.http.scaladsl.settings.ClientConnectionSettings
+import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings }
 import pekko.stream.Attributes
 import pekko.stream.Attributes.LogLevels
 import pekko.stream.OverflowStrategy
@@ -318,7 +322,6 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           ":scheme" -> "https",
           ":authority" -> "www.example.com",
           ":path" -> "/",
-          "content-length" -> "0",
           "user-agent" -> ClientConnectionSettings(system).userAgentHeader.get.value)
 
         def requestResponseRoundtrip(
@@ -353,6 +356,23 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
               HPackSpecExamples.C61FirstResponseWithHuffman, None)),
           expectedResponse = HPackSpecExamples.FirstResponse)
       })
+
+      List(
+        (HttpMethods.HEAD, "HEAD", "omits Content-Length", Seq.empty[String]),
+        (HttpMethods.DELETE, "DELETE", "omits Content-Length", Seq.empty[String]),
+        (HttpMethods.POST, "POST", "retains zero Content-Length", Seq("0"))).foreach {
+        case (method, methodName, expectedBehavior, expectedLengths) =>
+          s"$methodName without a body $expectedBehavior in one HEADERS frame".inAssertAllStagesStopped(
+            new TestSetup {
+              user.emitRequest(HttpRequest(method = method, uri = "https://www.example.com/"))
+              val pairs = network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = true)
+              pairs should contain(":method" -> methodName)
+              pairs.collect { case ("content-length", value) => value } shouldBe expectedLengths
+
+              network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+              user.expectResponse().status shouldBe StatusCodes.OK
+            })
+      }
 
       "send the Raw-Request-URI header verbatim as :path".inAssertAllStagesStopped(
         new SimpleRequestResponseRoundtripSetup {
@@ -492,6 +512,38 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           user.expectResponse().headers should be(HPackSpecExamples.FirstResponse.headers)
         })
 
+      "deliver only the final response after a split Early Hints field block" in StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with NetProbes
+        val network = setup.network
+        val user = setup.user
+        try {
+          user.emitRequest(Get("https://www.example.com/"))
+          network.expectDecodedResponseHEADERSPairs(1)
+
+          val finalLink = "</style.css>; rel=preload"
+          val hintOnlyLink = "</extra.js>; rel=preload"
+          val hintBlock =
+            network.encodeHeaderPairs(Seq(":status" -> "103", "link" -> finalLink, "link" -> hintOnlyLink))
+          val split = hintBlock.length / 2
+          network.sendHEADERS(1, endStream = false, endHeaders = false, hintBlock.take(split))
+          network.sendCONTINUATION(1, endHeaders = true, hintBlock.drop(split))
+
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("link", finalLink)))
+          val finalBody = ByteString("final response")
+          network.sendDATA(1, endStream = true, finalBody)
+
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          response.headers.filter(_.is("link")).map(_.value) shouldBe Seq(finalLink)
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe finalBody
+          user.requestOut.sendComplete()
+          user.responseIn.expectComplete()
+        } finally {
+          network.fromNet.sendComplete()
+          network.toNet.cancel()
+        }
+      }
+
       "accept response with one HEADERS and two CONTINUATION frames".inAssertAllStagesStopped(
         new TestSetup with NetProbes {
           user.emitRequest(Get("https://www.example.com/"))
@@ -530,6 +582,36 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         response.headers should contain(`Access-Control-Allow-Origin`.`*`)
       })
 
+      for (programmatic <- List(false, true))
+        s"apply the ${if (programmatic) "programmatic" else "configured"} outbound HPACK insertion policy on the connection"
+          .inAssertAllStagesStopped(
+            new TestSetup with NetProbes {
+              override def settings: ClientConnectionSettings =
+                super.settings.withHttp2Settings(
+                  if (programmatic)
+                    super.settings.http2Settings.withHpackIndexingPolicy((name, value) =>
+                      name == "x-synthetic-trace" && value == "trace-value")
+                  else Http2ClientSettings(
+                    """pekko.http.client.http2.hpack-no-index-headers = ["X-Synthetic-Trace"]"""))
+
+              val selected = "x-synthetic-trace"
+              val normal = "x-label"
+              val request = HttpRequest(uri = "https://www.example.com/",
+                headers = List(
+                  RawHeader("X-Synthetic-Trace", "trace-value"),
+                  RawHeader(normal, "stable-label")))
+              val fields = new Http2FrameProbe.IndexedHeaderProbe(Set(selected, normal))
+
+              for (streamId <- List(1, 3)) {
+                user.emitRequest(request)
+                val seen = fields.read(network.expectHeaderBlock(streamId))
+                seen(selected) shouldBe ("trace-value" -> false)
+                seen(normal) shouldBe ("stable-label" -> (streamId == 3))
+                network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "204")))
+                user.expectResponse().status shouldBe StatusCodes.NoContent
+              }
+            })
+
       "acknowledge change to SETTINGS_HEADER_TABLE_SIZE in next HEADER frame".inAssertAllStagesStopped(
         new TestSetup with NetProbes {
           network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 8192)
@@ -538,7 +620,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           user.emitRequest(Get("/"))
           val headerPayload = network.expectHeaderBlock(1)
 
-          // Dynamic Table Size Update (https://tools.ietf.org/html/rfc7541#section-6.3) is
+          // Dynamic Table Size Update (https://www.rfc-editor.org/rfc/rfc7541.html#section-6.3) is
           //
           // 0   1   2   3   4   5   6   7
           // +---+---+---+---+---+---+---+---+
@@ -601,6 +683,37 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         entityDataIn.expectBytes(2000)
         entityDataIn.expectComplete()
       })
+
+      "retain typed Content-Range on a single-part 206 response" in StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with NetProbes
+        val network = setup.network
+        val user = setup.user
+        try {
+          val request = Get("https://www.example.com/document").withHeaders(headers.Range(headers.ByteRange(2, 4)))
+          user.emitRequest(request)
+          network.expectDecodedResponseHEADERSPairs(1) should contain("range" -> "bytes=2-4")
+
+          network.sendHEADERS(1, endStream = false,
+            Seq(
+              RawHeader(":status", "206"),
+              RawHeader("content-range", "bytes 2-4/12"),
+              `Content-Type`(ContentTypes.`application/octet-stream`)))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.PartialContent
+          response.header[headers.`Content-Range`] shouldBe Some(headers.`Content-Range`(ContentRange(2, 4, 12)))
+          val javaRange = response.getHeader(classOf[pekko.http.javadsl.model.headers.ContentRange]).get()
+          javaRange.contentRange().getInstanceLength() shouldBe java.util.OptionalLong.of(12)
+
+          val data = ByteStringSinkProbe(response.entity.dataBytes)
+          network.sendDATA(1, endStream = true, ByteString("cde"))
+          data.expectBytes(ByteString("cde"))
+          data.expectComplete()
+        } finally {
+          network.fromNet.sendComplete()
+          network.toNet.cancel()
+        }
+      }
+
       "fail entity stream if peer sends RST_STREAM frame".inAssertAllStagesStopped(new WaitingForResponseData {
         val data1 = ByteString("abcdef")
         network.sendDATA(TheStreamId, endStream = false, data1)
@@ -851,6 +964,21 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       "disable Push via SETTINGS_ENABLE_PUSH" in new SettingsSetup {
         expectSetting(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0))
       }
+
+      "advertise the configured SETTINGS_MAX_HEADER_LIST_SIZE in the initial SETTINGS" in {
+        val configured = 48 * 1024
+        StreamTestKit.assertAllStagesStopped {
+          val setup = new SettingsSetup {
+            override def settings = super.settings.mapHttp2Settings(_.withMaxHeaderListSize(configured))
+          }
+
+          try setup.expectSetting(Setting(SettingIdentifier.SETTINGS_MAX_HEADER_LIST_SIZE, configured))
+          finally {
+            setup.network.fromNet.sendComplete()
+            setup.network.toNet.cancel()
+          }
+        }
+      }
     }
 
     "respect settings" should {
@@ -957,6 +1085,81 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.expect[HeadersFrame]().streamId shouldBe 11
           network.expect[HeadersFrame]().streamId shouldBe 13
         })
+      def withPendingRequestAtZero(request: HttpRequest)(
+          verify: (NetworkSide, TestSubscriber.Probe[HttpResponse]) => Unit): Unit = {
+        val frames = Http2FrameProbe()
+        val fromPeer = TestPublisher.probe[ByteString]()
+        val network = new NetworkSide(fromPeer, frames.plainDataProbe, frames)
+        val transport = new ClientTransport {
+          override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+              implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] = {
+            val local = new InetSocketAddress(0)
+            val remote = InetSocketAddress.createUnresolved(host, port)
+            Flow.fromSinkAndSource(network.toNet.sink, Source.fromPublisher(fromPeer))
+              .mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(local, remote)))
+          }
+        }
+        val requestSeen = Promise[Unit]()
+        val requests = TestPublisher.probe[HttpRequest]()
+        val responses = TestSubscriber.probe[HttpResponse]()
+        val settings = ClientConnectionSettings(system)
+          .mapHttp2Settings(_.withCompletionTimeout(5.seconds))
+          .withTransport(transport)
+        val client =
+          Http().connectionTo("www.example.com").withClientConnectionSettings(settings).http2WithPriorKnowledge()
+        Source.fromPublisher(requests).map { request =>
+          requestSeen.success(())
+          request
+        }.via(client).runWith(Sink.fromSubscriber(responses))
+
+        try {
+          val limit = SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS
+          network.toNet.expectBytes(Http2Protocol.ClientConnectionPreface)
+          network.expectSETTINGS()
+          network.sendSETTING(limit, 0)
+          network.expectSettingsAck()
+
+          requests.sendNext(request)
+          requestSeen.future.futureValue(Timeout(remainingOrDefault), Interval(10.millis))
+          requests.sendComplete()
+
+          // The request reached the client flow, but only SETTINGS may be acknowledged at zero capacity.
+          network.sendFrame(SettingsFrame(Nil))
+          network.expectSettingsAck()
+          verify(network, responses)
+        } finally network.toNet.cancel()
+      }
+
+      "keep a request pending while the peer allows zero streams and send it when capacity returns" in
+      StreamTestKit.assertAllStagesStopped {
+        withPendingRequestAtZero(Get("http://www.example.com/pending")) { (network, responses) =>
+          network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+          network.expectSettingsAck()
+
+          val headers = network.expectDecodedResponseHEADERSPairs(1)
+          headers should contain(":method" -> "GET")
+          headers should contain(":path" -> "/pending")
+          network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+          responses.requestNext().status shouldBe StatusCodes.OK
+          responses.expectComplete()
+          network.toNet.expectComplete()
+        }
+      }
+
+      "cancel the held request entity if the peer closes normally before capacity returns" in
+      StreamTestKit.assertAllStagesStopped {
+        val body = TestPublisher.probe[ByteString]()
+        val request = Post("http://www.example.com/pending-upload",
+          HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(body)))
+        withPendingRequestAtZero(request) { (network, responses) =>
+          responses.request(1)
+          network.fromNet.sendComplete()
+          responses.expectComplete()
+          network.toNet.expectComplete()
+          body.expectCancellation()
+        }
+      }
+
       "pull the next request when a cancelled response entity frees a stream slot".inAssertAllStagesStopped(
         new TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)) with NetProbes {
           val request = HttpRequest(uri = "https://www.example.com/")
@@ -1081,11 +1284,13 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
           network.sendFrame(HeadersFrame(streamId = 1, endStream = true, endHeaders = true,
             HPackSpecExamples.C61FirstResponseWithHuffman, None))
+          user.expectResponse().status shouldBe HPackSpecExamples.FirstResponse.status
           network.expectNoBytes(100.millis)
 
           // Once 1 and 3 are closed, there'll be capacity for 7 to go through
           network.sendFrame(HeadersFrame(streamId = 3, endStream = true, endHeaders = true,
             HPackSpecExamples.C61FirstResponseWithHuffman, None))
+          user.expectResponse().status shouldBe HPackSpecExamples.FirstResponse.status
           network.expect[HeadersFrame]().streamId shouldBe 7
           // .. but not enough capacity for 9
           user.emitRequest(request)
@@ -1100,6 +1305,117 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         user.emitRequest(Get("/"))
         network.expectDecodedHEADERS(streamId, endStream = true)
       }
+      for (contentType <- Seq[Option[ContentType]](None, Some(ContentTypes.`text/plain(UTF-8)`))) {
+        val description = if (contentType.isDefined) "with a Content-Type" else "without a Content-Type"
+        s"preserve a known-empty zero-length response $description by default" in
+        StreamTestKit.assertAllStagesStopped {
+          val setup = new TestSetup with NetProbes
+          try {
+            val streamId = 1
+            setup.user.emitRequest(Get("https://www.example.com/"))
+            setup.network.expectDecodedHEADERS(streamId, endStream = true)
+            val initial = Seq(RawHeader(":status", "200"), `Content-Length`(0)) ++
+              contentType.map(`Content-Type`(_))
+            setup.network.sendHEADERS(streamId, endStream = false, initial)
+            val response = setup.user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            val expected = contentType.fold(HttpEntity.Empty)(HttpEntity.Strict(_, ByteString.empty))
+            response.entity shouldBe expected
+            response.entity.isKnownEmpty shouldBe true
+            response.entity.contentLengthOption shouldBe Some(0L)
+            setup.network.sendDATA(streamId, endStream = true, ByteString.empty)
+          } finally {
+            setup.network.fromNet.sendError(new RuntimeException("test cleanup"))
+            setup.network.toNet.cancel()
+          }
+        }
+      }
+
+      abstract class WithZeroLengthResponseTrailers extends TestSetup {
+        override def settings: ClientConnectionSettings =
+          super.settings.mapHttp2Settings(_.withExposeZeroLengthResponseTrailers(true))
+
+        val streamId = 1
+        user.emitRequest(Get("https://www.example.com/"))
+        network.expectDecodedHEADERS(streamId, endStream = true)
+      }
+
+      "expose zero-length response trailers when explicitly enabled".inAssertAllStagesStopped(
+        new WithZeroLengthResponseTrailers {
+          val javaSettings: pekko.http.javadsl.settings.Http2ClientSettings = settings.http2Settings
+          javaSettings.getExposeZeroLengthResponseTrailers shouldBe true
+          javaSettings.withExposeZeroLengthResponseTrailers(false).getExposeZeroLengthResponseTrailers shouldBe false
+          // The application defines this field for use in trailers.
+          val result = RawHeader("x-processing-result", "saved")
+          network.sendHEADERS(streamId, endStream = false,
+            Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          response.header("x-processing-result") shouldBe None
+          response.entity shouldBe a[Chunked]
+          response.entity.contentLengthOption shouldBe None
+          val chunks = response.entity.asInstanceOf[Chunked]
+            .chunks.runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+          chunks.request(1)
+          network.sendHEADERS(streamId, endStream = true, Seq(result))
+
+          chunks.expectNext() shouldBe LastChunk(trailer = Seq(result))
+          chunks.expectComplete()
+        })
+
+      val cachedTag = headers.ETag("cached")
+      val ifNoneMatch = headers.`If-None-Match`(headers.EntityTagRange(cachedTag.etag))
+      val get = Get("https://www.example.com/")
+      for ((name, request, status, responseHeaders) <- Seq(
+          ("HEAD 200", get.withMethod(HttpMethods.HEAD), StatusCodes.OK, Seq.empty[HttpHeader]),
+          ("conditional GET 304", get.addHeader(ifNoneMatch), StatusCodes.NotModified, Seq(cachedTag)))) {
+        s"remain known-empty and keep only caller attributes for an opted-in $name".inAssertAllStagesStopped(
+          new TestSetup {
+            override def settings: ClientConnectionSettings =
+              super.settings.mapHttp2Settings(_.withExposeZeroLengthResponseTrailers(true))
+
+            val streamId = 1
+            val key = AttributeKey[SimpleRequestResponseAttribute[String]]("zero-length-response-caller")
+            val association = SimpleRequestResponseAttribute(name)
+            user.emitRequest(request.addAttribute(key, association))
+            val sent = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+            sent.filter(_._1 == ":method") shouldBe Seq(":method" -> request.method.value)
+            val expectedCondition = request.header[headers.`If-None-Match`].toList.map(h => "if-none-match" -> h.value)
+            sent.filter(_._1 == "if-none-match") shouldBe expectedCondition
+
+            val initial = Seq(RawHeader(":status", status.intValue.toString)) ++ responseHeaders
+            network.sendHEADERS(streamId, endStream = true, initial)
+            val response = user.expectResponse()
+            response.status shouldBe status
+            response.entity.isKnownEmpty shouldBe true
+            response.entity.contentLengthOption shouldBe Some(0L)
+            response.attributes shouldBe Map(key -> association)
+          })
+      }
+
+      "complete an opted-in zero-length entity when there are no trailers".inAssertAllStagesStopped(
+        new WithZeroLengthResponseTrailers {
+          network.sendHEADERS(streamId, endStream = false,
+            Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+          val response = user.expectResponse()
+          response.entity shouldBe a[Chunked]
+          val chunks = response.entity.asInstanceOf[Chunked]
+            .chunks.runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+          chunks.request(1)
+          network.sendDATA(streamId, endStream = true, ByteString.empty)
+          chunks.expectComplete()
+        })
+
+      "remain known-empty when the initial headers end an opted-in zero-length response".inAssertAllStagesStopped(
+        new WithZeroLengthResponseTrailers {
+          network.sendHEADERS(streamId, endStream = true,
+            Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+          val response = user.expectResponse()
+          response.entity shouldBe HttpEntity.Empty
+          response.entity.contentLengthOption shouldBe Some(0L)
+        })
+
       "support trailing headers for responses".inAssertAllStagesStopped(new WaitingForResponseSetup {
         network.sendHEADERS(streamId, endStream = false,
           Seq(
@@ -1115,6 +1431,21 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         val chunks = response.entity.asInstanceOf[Chunked].chunks.runWith(Sink.seq).futureValue
         chunks(0) should be(Chunk("asdf"))
         chunks(1) should be(LastChunk(extension = "", List(RawHeader("grpc-status", "0"))))
+      })
+
+      "expose trailers without DATA or Content-Length".inAssertAllStagesStopped(new WaitingForResponseSetup {
+        network.sendHEADERS(streamId, endStream = false,
+          Seq(RawHeader(":status", "200"), RawHeader("trailer", "etag")))
+
+        val response = user.expectResponse()
+        response.status shouldBe StatusCodes.OK
+        response.headers.exists(_.is("etag")) shouldBe false
+        response.entity shouldBe a[Chunked]
+        val chunks = response.entity.asInstanceOf[Chunked].chunks.runWith(Sink.seq)
+
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader("etag", "\"response-v1\"")))
+
+        chunks.futureValue shouldBe Seq(LastChunk(trailer = Seq(headers.ETag("response-v1"))))
       })
 
     }
@@ -1147,7 +1478,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           user.requestOut.expectCancellation()
         })
 
-      "fail a response entity whose final data is still buffered when the peer closes its sending side".inAssertAllStagesStopped(
+      "deliver a response entity whose final data is still buffered when the peer closes its sending side".inAssertAllStagesStopped(
         new ReceivingResponseEntity {
           // Use up the demand of 2 signalled by the fixture.
           receiveEntityData()
@@ -1155,18 +1486,21 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.expectWindowUpdate()
           network.expectWindowUpdate()
 
-          // The consumer has no demand left. One more chunk is still pulled out of the stream buffer by the entity
-          // stream, so the chunk carrying END_STREAM after it stays buffered and the entity outlet stays open.
           network.sendDATA(1, endStream = false, ByteString("more"))
           network.sendDATA(1, endStream = true, ByteString("tail"))
+          // No remaining demand: the later assertion must observe these bytes only after EOF.
           entity.expectNoMessage(100.millis)
-
           network.fromNet.sendComplete()
-
-          // The entity must not complete normally without its tail.
-          entity.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
           expectGracefulCompletion()
           user.requestOut.expectCancellation()
+
+          // Only ask for the retained bytes once the connection has completed, without assuming chunk boundaries.
+          val expected = ByteString("moretail")
+          entity.request(2)
+          val first = entity.expectNext()
+          val actual = if (first.length < expected.length) first ++ entity.expectNext() else first
+          actual shouldBe expected
+          entity.expectComplete()
         })
 
       "preserve the connection failure in the delivered entity".inAssertAllStagesStopped(
@@ -1248,6 +1582,40 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         tlsSessionInfoHeader.session shouldBe expectedSession
         response.attribute(AttributeKeys.sslSession).get.session shouldBe expectedSession
       })
+    }
+
+    "render the client User-Agent" should {
+      import pekko.http.scaladsl.model.headers.`User-Agent`
+
+      val configured = `User-Agent`("configured-client/1.0")
+      val explicit = `User-Agent`("explicit-client/2.0")
+      val cases: Seq[(String, Option[`User-Agent`], Option[`User-Agent`], List[String])] = Seq(
+        ("omit an explicitly disabled default", None, None, List.empty[String]),
+        ("use the configured value without a request header", Some(configured), None, List("configured-client/1.0")),
+        ("keep an explicit request value with no default", None, Some(explicit), List("explicit-client/2.0")),
+        ("send exactly one explicit value instead of a configured default", Some(configured), Some(explicit),
+          List("explicit-client/2.0")))
+
+      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
+        name in StreamTestKit.assertAllStagesStopped {
+          val setup = new TestSetup with NetProbes {
+            override def settings = super.settings.withUserAgentHeader(defaultAgent)
+          }
+
+          try {
+            setup.user.emitRequest(HttpRequest(
+              uri = "https://www.example.com/client-info", headers = requestAgent.toList))
+            val headers = setup.network.expectDecodedResponseHEADERSPairs(1)
+            headers.filter(_._1.equalsIgnoreCase("user-agent")) shouldBe
+            expected.map(value => "user-agent" -> value)
+            setup.network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+            setup.user.expectResponse().status shouldBe StatusCodes.OK
+          } finally {
+            setup.network.fromNet.sendComplete()
+            setup.network.toNet.cancel()
+          }
+        }
+      }
     }
 
     "support for configurable ping" should {
